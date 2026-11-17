@@ -1,0 +1,31 @@
+# Suggested per-role configuration. The application remains the coordinator.
+roles:
+  interpretation:
+    skill: interpretation-worker
+    tasks: [interpret, repair]
+    tools: []
+  news_macro_analyst:
+    skill: news-macro-analyst
+    tasks: [analyze]
+    tools: []
+  fundamental_analyst:
+    skill: fundamental-analyst
+    tasks: [analyze]
+    tools: []
+  technical_view:
+    skill: technical-view
+    tasks: [analyze]
+    tools: []
+    enabled: false
+  portfolio_manager:
+    skill: portfolio-manager
+    tasks: [assess_threshold, risk_action]
+    tools: []
+  research_decision:
+    skill: research-decision
+    tasks: [propose, revise, repair]
+    tools: []
+  critic:
+    skill: critic
+    tasks: [critique]
+    tools: []

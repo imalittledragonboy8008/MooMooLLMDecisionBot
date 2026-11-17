@@ -1,0 +1,294 @@
+# Replay harness scenarios — plain data, edit freely, no code changes needed.
+#
+# Run all offline:      uv run python replay/replay.py run
+# Run some / repeated:  uv run python replay/replay.py run --scenario stale_quotes,lost_response,lost_response
+# Your own file:        uv run python replay/replay.py run --scenarios my_scenarios.yaml
+#
+# Scenario keys
+#   id, description     identity; `mode: paper` marks a live-book scenario
+#   clock               offline start time (ISO-8601 with offset); paper mode refuses it
+#   broker.cash/prices  offline synthetic book; paper mode refuses them
+#   broker.positions    offline seed holdings, bought at the opening prices
+#   broker.options      FakeBroker gate flags (rejects_duplicates, supports_fractional, ...)
+#   config              dotted overrides on top of production config.yaml (harness-local)
+#   steps[]             in order:
+#     articles[]        {source, tickers, title, text, published, event_type, url}
+#     quotes            offline price moves {TICKER: price}
+#     faults[]          offline only: {kind: stale_quote, ticker, age_seconds, repeat}
+#                       or {kind: lost_response} (broker accepts, response is lost)
+#     agent             scripted agent output per task: interpret / propose / critique /
+#                       revise / repair / analyze. "@evidence" in a citation list resolves
+#                       to the interpretation ids the orchestrator actually supplied.
+#                       `agent.by_ticker.<TICKER>` overrides those tasks for one ticker's
+#                       cycles (needed when a scheduled review fires for other holdings).
+#     agent_fail[]      role or task names that raise AgentError
+#     advance           seconds to move the clock (offline) / sleep (paper, capped at 5)
+#     restart           rebuild the execution engine => startup reconciliation
+#     crash             offline only: stop the step right after order submission,
+#                       so the next `restart` step is the one that reconciles
+#     run_cycles        false to only ingest (default true)
+#   expect              assertions; see check_expectations() in replay.py
+#
+# Scripted agents demonstrate mechanics, not model judgment.
+
+scenarios:
+  - id: cash_patience
+    description: repeated weak signals + scheduled reviews never move cash
+    clock: "2026-11-16T12:29:00-05:00"
+    broker:
+      cash: 100000.0
+      prices: {NVDA: 100.0, AMD: 120.0, GOOGL: 170.0, MU: 90.0, TSLA: 240.0}
+      positions: [{ticker: NVDA, quantity: 10}]
+    steps:
+      - articles:
+          - {source: reddit, tickers: [NVDA], title: "NVDA chatter about a possible GPU price cut",
+             text: "Some traders on reddit think Nvidia might cut GPU prices next quarter. Nobody has confirmed anything and the thread is mostly speculation about Nvidia.",
+             published: "2026-11-16T12:20:00-05:00", event_type: social}
+          - {source: news, tickers: [NVDA], title: "Analyst muses on Nvidia supply",
+             text: "One analyst mused that Nvidia supply could loosen sometime next year. The note has no price target and Nvidia did not comment.",
+             published: "2026-11-16T12:25:00-05:00", event_type: news}
+        agent:
+          interpret: {relevant: true, sentiment: neutral, category: commentary,
+                      thesis_impact: no_effect, importance: 0.2, uncertainty: 0.7,
+                      abstain: false, reasoning_summary: "unconfirmed chatter"}
+          propose: {action: hold, target_weight: 0.10, confidence: 0.3,
+                    thesis: "speculation only, thesis unchanged",
+                    invalidation: "confirmed price cut"}
+        advance: 900
+      - articles:
+          - {source: news, tickers: [NVDA], title: "Nvidia mentioned in a sector roundup",
+             text: "A sector roundup mentions Nvidia among several chip names. The article adds no new information about Nvidia revenue or guidance.",
+             published: "2026-11-16T12:50:00-05:00", event_type: news}
+        agent:
+          interpret: {relevant: true, sentiment: neutral, category: commentary,
+                      thesis_impact: no_effect, importance: 0.15, uncertainty: 0.8,
+                      abstain: false, reasoning_summary: "no new information"}
+          propose: {action: hold, target_weight: 0.10, confidence: 0.25,
+                    thesis: "nothing actionable", invalidation: "real guidance change"}
+        advance: 900
+      - advance: 9360   # reaches the 15:30 ET review slot
+        agent:
+          propose: {action: hold, target_weight: 0.10, confidence: 0.3,
+                    thesis: "review: thesis intact", invalidation: "demand collapses"}
+    expect:
+      cycles: 3
+      reviews_fired: 3
+      decisions: 3
+      decision_states: [abandoned, abandoned, abandoned]
+      orders: 0
+      broker_submits: 0
+      cash: 99000.0
+      positions: {NVDA: 10}
+      reasons_contain: ["no exposure change"]
+
+  - id: duplicate_rumors
+    description: the same rumor from several outlets becomes one cycle, not several
+    clock: "2026-11-16T10:00:00-05:00"
+    broker:
+      cash: 100000.0
+      prices: {NVDA: 100.0, AMD: 120.0, GOOGL: 170.0, MU: 90.0, TSLA: 240.0}
+    steps:
+      - articles:
+          - {source: news, tickers: [NVDA], title: "Nvidia said to win new datacenter contract",
+             text: "Nvidia is reportedly about to win a large datacenter contract from a hyperscaler, according to people familiar with the plan. Nvidia declined to comment on the report.",
+             published: "2026-11-16T09:50:00-05:00", event_type: news}
+          - {source: reddit, tickers: [NVDA], title: "Nvidia said to win new datacenter contract",
+             text: "Nvidia is reportedly about to win a large datacenter contract from a hyperscaler, according to people familiar with the plan. Nvidia declined to comment.",
+             published: "2026-11-16T09:55:00-05:00", event_type: social}
+          # identical source+title+tickers => FeedRunner dedupes it, never interpreted
+          - {source: news, tickers: [NVDA], title: "Nvidia said to win new datacenter contract",
+             text: "Nvidia is reportedly about to win a large datacenter contract from a hyperscaler, according to people familiar with the plan. Nvidia declined to comment on the report.",
+             published: "2026-11-16T09:50:00-05:00", event_type: news}
+        agent:
+          interpret: {relevant: true, sentiment: bullish, category: product,
+                      thesis_impact: supports, importance: 0.6, uncertainty: 0.3,
+                      abstain: false, reasoning_summary: "unconfirmed but specific"}
+          propose: {action: buy, target_weight: 0.10, confidence: 0.6,
+                    thesis: "datacenter contract supports the demand thesis",
+                    invalidation: "the contract is denied"}
+        advance: 900
+    expect:
+      articles: 2
+      duplicates: 1
+      interpretations: 2
+      cycles: 1
+      orders: 1
+      fills: 1
+      positions: {NVDA: 100}
+      cash: 90000.0
+
+  - id: earnings_guidance
+    description: earnings beat with reduced guidance routes on metadata, still no trade
+    clock: "2026-11-16T09:35:00-05:00"
+    broker:
+      cash: 100000.0
+      prices: {NVDA: 100.0, AMD: 120.0, GOOGL: 170.0, MU: 90.0, TSLA: 240.0}
+      positions: [{ticker: NVDA, quantity: 20}]
+    steps:
+      - articles:
+          - {source: earnings_release, tickers: [NVDA], title: "Nvidia Q3 results beat, guidance lowered",
+             text: "Nvidia quarterly results beat revenue estimates, but the company lowers guidance for next quarter citing slower datacenter orders.",
+             published: "2026-11-16T09:31:00-05:00", event_type: earnings}
+        agent:
+          interpret: {relevant: true, sentiment: neutral, category: guidance,
+                      thesis_impact: contradicts, importance: 0.8, uncertainty: 0.2,
+                      abstain: false, reasoning_summary: "beat offset by lower guidance"}
+          critique: {summary: "guidance cut outweighs the beat; do not add",
+                     missing_evidence_queries: [{keyword: guidance}]}
+          propose: {action: hold, target_weight: 0.20, confidence: 0.5,
+                    thesis: "beat and guidance cut offset", invalidation: "orders recover"}
+        advance: 5
+    expect:
+      cycles: 1
+      lanes: [fast]
+      trigger_kinds: [hard_event, scheduled_review]  # the review merges into the queued cycle
+      orders: 0
+      broker_submits: 0
+      cash: 98000.0
+      positions: {NVDA: 20}
+      reasons_contain: ["no exposure change"]
+
+  - id: correlated_exposure
+    description: semis factor cap blocks the third correlated name until the target shrinks
+    clock: "2026-11-16T10:00:00-05:00"
+    broker:
+      cash: 100000.0
+      prices: {NVDA: 100.0, AMD: 120.0, GOOGL: 170.0, MU: 90.0, TSLA: 240.0}
+      positions: [{ticker: NVDA, quantity: 200}, {ticker: AMD, quantity: 100}]
+    steps:
+      - articles:
+          - {source: earnings_release, tickers: [MU], title: "Micron beats on memory pricing",
+             text: "Micron quarterly results beat estimates as memory pricing improved and management raised its outlook for datacenter demand.",
+             published: "2026-11-16T09:58:00-05:00", event_type: earnings}
+        agent:
+          interpret: {relevant: true, sentiment: bullish, category: earnings,
+                      thesis_impact: supports, importance: 0.8, uncertainty: 0.2,
+                      abstain: false, reasoning_summary: "beat plus raised outlook"}
+          # the 08:00 review is already past due for the seeded NVDA/AMD holdings,
+          # so those review cycles must answer "hold" instead of buying MU
+          by_ticker:
+            MU:
+              propose: {action: buy, target_weight: 0.15, confidence: 0.7,
+                        thesis: "memory pricing recovery", invalidation: "pricing rolls over"}
+        advance: 5
+      - articles:
+          - {source: news, tickers: [MU], title: "Micron adds datacenter memory design win",
+             text: "Micron secured a new datacenter memory design win, and Nvidia and AMD customers are also expanding capacity in the same group.",
+             published: "2026-11-16T10:20:00-05:00", event_type: news}
+        agent:
+          interpret: {relevant: true, sentiment: bullish, category: product,
+                      thesis_impact: supports, importance: 0.6, uncertainty: 0.3,
+                      abstain: false, reasoning_summary: "incremental design win"}
+          by_ticker:
+            MU:
+              propose: {action: buy, target_weight: 0.05, confidence: 0.6,
+                        thesis: "small addition inside the semis cap",
+                        invalidation: "design win lost"}
+        advance: 900   # non-hard-event: the slow lane waits out the settle buffer
+    expect:
+      cycles: 4
+      decisions: 4
+      decision_states: [abandoned, abandoned, abandoned, filled]
+      orders: 1
+      fills: 1
+      positions: {NVDA: 200, AMD: 100, MU: 55}
+      cash: 63050.0
+      reasons_contain: ["factor concentration cap"]
+
+  - id: stale_quotes
+    description: a stale quote blocks the entry instead of trading on an old price
+    clock: "2026-11-16T10:00:00-05:00"
+    broker:
+      cash: 100000.0
+      prices: {NVDA: 100.0, AMD: 120.0, GOOGL: 170.0, MU: 90.0, TSLA: 240.0}
+    steps:
+      - faults: [{kind: stale_quote, ticker: NVDA, age_seconds: 600, repeat: true}]
+        quotes: {NVDA: 101.0}
+        articles:
+          - {source: earnings_release, tickers: [NVDA], title: "Nvidia reports record datacenter revenue",
+             text: "Nvidia quarterly results beat revenue estimates with record datacenter revenue and raised guidance.",
+             published: "2026-11-16T09:58:00-05:00", event_type: earnings}
+        agent:
+          interpret: {relevant: true, sentiment: bullish, category: earnings,
+                      thesis_impact: supports, importance: 0.9, uncertainty: 0.1,
+                      abstain: false, reasoning_summary: "clear beat and raise"}
+          propose: {action: buy, target_weight: 0.10, confidence: 0.8,
+                    thesis: "record datacenter revenue", invalidation: "demand collapses"}
+        advance: 5
+    expect:
+      cycles: 1
+      orders: 0
+      broker_submits: 0
+      decision_states: [abandoned]
+      cash: 100000.0
+      positions: {}
+      reasons_contain: ["stale or missing quote for NVDA"]
+
+  - id: lost_response
+    description: broker accepts, the response is lost, and reconciliation never re-buys
+    clock: "2026-11-16T10:00:00-05:00"
+    broker:
+      cash: 100000.0
+      prices: {NVDA: 100.0, AMD: 120.0, GOOGL: 170.0, MU: 90.0, TSLA: 240.0}
+    steps:
+      - faults: [{kind: lost_response}]
+        articles:
+          - {source: earnings_release, tickers: [NVDA], title: "Nvidia beats and raises guidance",
+             text: "Nvidia quarterly results beat revenue estimates and the company raises guidance for next quarter on datacenter demand.",
+             published: "2026-11-16T09:58:00-05:00", event_type: earnings}
+        agent:
+          interpret: {relevant: true, sentiment: bullish, category: earnings,
+                      thesis_impact: supports, importance: 0.9, uncertainty: 0.1,
+                      abstain: false, reasoning_summary: "beat and raise"}
+          propose: {action: buy, target_weight: 0.10, confidence: 0.8,
+                    thesis: "beat and raise supports the demand thesis",
+                    invalidation: "demand collapses"}
+        advance: 5
+        crash: true      # die after the submit, before polling
+      - restart: true    # crash/restart: reconcile the unknown order from the store
+        advance: 5
+    expect:
+      cycles: 1
+      decisions: 1
+      intents: 1
+      orders: 1
+      order_states: [filled]
+      fills: 1
+      broker_submits: 1
+      recovery_matched: 1
+      decision_states: [filled]
+      blocked_tickers: []
+      positions: {NVDA: 100}
+      cash: 90000.0
+      reasons_contain: ["gateway lost mid-submit"]
+
+  - id: paper_smoke
+    description: LIVE paper book 5828025 — needs `paper --max-orders 1` and explicit approval
+    mode: paper
+    broker: {}
+    # Re-running replays the same article into the same persistent store
+    # (replay/data/paper-paper_smoke.sqlite3), so FeedRunner dedupes it and no
+    # cycle fires. For another live order, change the title or move the store
+    # aside; the book's own positions are never touched either way.
+    steps:
+      - articles:
+          - {source: earnings_release, tickers: [NVDA], title: "Nvidia Q3 results beat revenue estimates",
+             text: "Nvidia quarterly results beat revenue estimates on continued datacenter demand, according to the company's release.",
+             published: "2026-11-16T09:31:00-05:00", event_type: earnings}
+        agent:
+          interpret: {relevant: true, sentiment: bullish, category: earnings,
+                      thesis_impact: supports, importance: 0.7, uncertainty: 0.3,
+                      abstain: false, reasoning_summary: "smoke run"}
+          propose: {action: buy, target_weight: 0.002, confidence: 0.5,
+                    thesis: "bounded paper smoke order", invalidation: "smoke run ends"}
+        advance: 3
+    expect:
+      cycles: 1
+      broker_submits: 1
+      intents: 1
+      orders: 1
+      order_states: [filled]      # _settle() waits out the async paper fill
+      fills: 1
+      decisions: 1
+      decision_states: [filled]
+      blocked_tickers: []

@@ -1,0 +1,7 @@
+{
+  "name": "moomoo-trading-agents-default",
+  "description": "Minimal shared runtime for read-only Qoder trading research agents.",
+  "config": {
+    "type": "cloud"
+  }
+}

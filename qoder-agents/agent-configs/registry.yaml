@@ -1,0 +1,13 @@
+# Paste/merge this agents mapping into config/config.yaml.
+# This package file is not a separate registry consumed at runtime.
+# Replace null IDs and defaults with tested IDs/model; pin tested numeric versions.
+# Agent IDs/versions are configuration metadata; credentials remain secrets.
+agents:
+  orchestrator: {model: default, prompt_version: v1}
+  interpretation: {agent_id: null, agent_version: 1, model: default, prompt_version: v1}
+  news_macro_analyst: {agent_id: null, agent_version: 1, model: default, prompt_version: v1}
+  fundamental_analyst: {agent_id: null, agent_version: 1, model: default, prompt_version: v1}
+  technical_view: {enabled: false, agent_id: null, agent_version: 1, model: default, prompt_version: v1}
+  portfolio_manager: {agent_id: null, agent_version: 1, model: default, prompt_version: v1}
+  research_decision: {agent_id: null, agent_version: 1, model: default, prompt_version: v1}
+  critic: {scope: exposure_changing, agent_id: null, agent_version: 1, model: default, prompt_version: v1}

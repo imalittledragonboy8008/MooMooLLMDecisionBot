@@ -1,0 +1,389 @@
+"""moomoo OpenAPI MCP transport — paper (SIMULATE) only, one pinned account.
+
+Talks to the moomoo MCP connector through the Qoder MCP proxy (see mcp.py).
+Every paper call is scoped to `broker.paper_acc_id` + `broker.market_id`; the
+usual login also exposes a generic US paper book, so an unpinned transport
+would quietly trade a book outside the competition and must fail closed.
+
+Tool names and payloads mirror the moomoo OpenAPI MCP server (v1.0.0). This is
+the replacement for the OpenD daemon transport: no local gateway, no socket.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import date, datetime
+
+from ..calendar import REGULAR_CLOSE, REGULAR_OPEN, SessionInfo
+from ..clock import UTC, now_et, now_utc
+from .mcp import MCPClient
+from .types import (
+    AccountInfo,
+    BrokerError,
+    OrderRequest,
+    OrderStatus,
+    Position,
+    Quote,
+)
+
+log = logging.getLogger(__name__)
+
+_OPEN_STATES = frozenset({"MORNING", "AFTERNOON", "TRADING"})
+_CLOSED_STATES = frozenset({"CLOSED", "REST", "HOLIDAY", "AFTER_HOURS_END",
+                            "PRE_MARKET_BEGIN", "NONE"})
+_STATE_MAP = {
+    "SUBMITTED": "submitted", "WAITING_SUBMIT": "submitted", "SUBMITTING": "submitted",
+    "UNREPORTED": "submitted", "NEW": "submitted", "PENDING": "submitted",
+    "FILLED_ALL": "filled", "FILLED": "filled", "COMPLETED": "filled",
+    "FILLED_PART": "partially_filled", "PARTIALLY_FILLED": "partially_filled",
+    "PART_FILLED": "partially_filled",
+    "CANCELLED_ALL": "cancelled", "CANCELLED_PART": "cancelled", "CANCELLED": "cancelled",
+    "CANCELED_ALL": "cancelled", "CANCELED_PART": "cancelled", "CANCELED": "cancelled",
+    "DELETED": "cancelled",
+    "FAILED": "rejected", "REJECTED": "rejected", "DISABLED": "rejected",
+    "EXPIRED": "expired",
+}
+# The paper backend returns numeric `status`, which is NOT the OpenD proto
+# enum: observed live 2026-11-17, 2 = working/queued and 5 = cancelled
+# (5 appeared exactly at cancel, with no fill). Unseen codes stay "unknown"
+# and are resolved from cum_qty in _row_to_status when possible.
+_NUM_STATE_MAP = {2: "submitted", 5: "cancelled"}
+
+
+def _us_code(ticker: str) -> str:
+    return ticker if ticker.startswith("US.") else f"US.{ticker}"
+
+
+def _plain_ticker(code: str) -> str:
+    return code.split(".", 1)[1] if "." in code else code
+
+
+def _qty_str(value: float) -> str:
+    return f"{value:g}"
+
+
+def _pick(row: dict, *names: str):
+    for name in names:
+        if name in row and row[name] is not None:
+            return row[name]
+    return None
+
+
+def _num(value, default: float = 0.0) -> float:
+    if value is None or value == "":
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _opt_num(value) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+class MoomooMCPClient:
+    def __init__(self, mcp: MCPClient, *, acc_id: int | str | None = None,
+                 market_id: int = 100):
+        self._mcp = mcp
+        self.acc_id = str(acc_id) if acc_id not in (None, "", 0, "0") else None
+        self.market_id = int(market_id)
+        self._market: int | None = None
+
+    def _acc(self) -> str:
+        if self.acc_id is None:
+            raise BrokerError("broker.paper_acc_id is unset — refusing to trade an unpinned account")
+        return self.acc_id
+
+    def _call(self, tool: str, args: dict | None = None) -> dict:
+        body = self._mcp.call(tool, args or {})
+        ret = body.get("ret_code")
+        if ret not in (None, 0):
+            raise BrokerError(f"{tool}: ret_code={ret} {body.get('ret_msg', '')}".strip())
+        if body.get("s") not in (None, "ok"):
+            raise BrokerError(f"{tool}: status={body.get('s')}")
+        return body.get("data") or {}
+
+    # -- lifecycle ----------------------------------------------------------
+
+    def connect(self) -> None:
+        # Config faults are reported before any network call: a bad pin must not
+        # be diagnosable as "endpoint down".
+        self._acc()
+        self._mcp.initialize()
+        data = self._call("sim_trade_account_list")
+        accounts = data.get("accounts") or []
+        for row in accounts:
+            if str(row.get("account_id")) != self.acc_id:
+                continue
+            market = int(row.get("market_id", -1))
+            if market != self.market_id:
+                raise BrokerError(
+                    f"paper_acc_id {self.acc_id} is a market {market} account, "
+                    f"config pins market {self.market_id}")
+            self._market = market
+            log.info("connected to paper account %s (%s, market %s)",
+                     self.acc_id, row.get("account_title", "?"), market)
+            return
+        seen = [str(r.get("account_id")) for r in accounts]
+        raise BrokerError(
+            f"paper_acc_id {self.acc_id} is not among this login's paper accounts "
+            f"{seen} — refusing to trade")
+
+    def close(self) -> None:
+        self._mcp.close()
+
+    def is_connected(self) -> bool:
+        return self._mcp.is_connected() and self._market is not None
+
+    def _market_or_fail(self) -> int:
+        if self._market is None:
+            raise BrokerError("not connected — call connect() first")
+        return self._market
+
+    # -- quotes ---------------------------------------------------------------
+
+    def subscribe_quotes(self, tickers: list[str]) -> None:
+        # MCP quotes are pulled per call (no push subscription); the moomoo
+        # backend handles entitlement. Keep the call so rate-limit callers and
+        # the BrokerSession interface stay unchanged.
+        if not tickers:
+            raise BrokerError("subscribe_quotes called with no tickers")
+
+    def get_quote(self, ticker: str) -> Quote:
+        data = self._call("quote_stock_quote", {"code_list": [_us_code(ticker)]})
+        quotes = data.get("quote_list") or []
+        if not quotes:
+            raise BrokerError(f"quote_stock_quote returned no quote for {ticker}")
+        row = quotes[0]
+        ts_ms = _opt_num(row.get("data_time"))
+        if not ts_ms:
+            raise BrokerError(f"quote for {ticker} has no exchange timestamp")
+        return Quote(
+            ticker=ticker,
+            price=float(row["last_price"]),
+            volume=_num(row.get("volume")),
+            timestamp=datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC),
+            quote_type="unknown",  # gate 1/5 determine real-time vs delayed
+        )
+
+    # -- orders ------------------------------------------------------------------
+
+    def submit_order(self, req: OrderRequest) -> OrderStatus:
+        market_order = req.order_type == "market"
+        args = {
+            "acc_id": self._acc(),
+            "market": self._market_or_fail(),
+            "symbol": _us_code(req.ticker),
+            "order_type": 3 if market_order else 1,
+            "order_side": 1 if req.side == "buy" else 2,
+            "qty": _qty_str(req.quantity),
+            "text": req.client_order_id,  # stored; gate 2 checks the echo
+            "order_trade_time_type": 2 if req.extended_hours else 0,
+        }
+        if not market_order:
+            args["price"] = _qty_str(float(req.limit_price or 0.0))
+        data = self._call("sim_trade_input_order", args)
+        if data.get("need_order_confirm"):
+            # Never silently complete a confirmation-required order.
+            raise BrokerError(
+                f"place_order for {req.client_order_id} requires manual confirmation")
+        order_id = _pick(data, "order_id", "orderId", "id")
+        if order_id in (None, ""):
+            raise BrokerError(f"place_order returned no order id: {data}")
+        return OrderStatus(
+            client_order_id=req.client_order_id,
+            broker_order_id=str(order_id),
+            state="submitted",
+            remaining_qty=req.quantity,
+            raw=data,
+        )
+
+    def _orders(self) -> list[dict]:
+        end_us = int(now_utc().timestamp() * 1_000_000)
+        begin_us = end_us - 30 * 24 * 3600 * 1_000_000
+        rows: list[dict] = []
+        next_key = ""
+        for _ in range(20):  # bounded pagination; older pages are irrelevant here
+            args = {"acc_id": self._acc(), "market": self._market_or_fail(),
+                    "time_begin": begin_us, "time_end": end_us, "page_size": 100}
+            if next_key:
+                args["next_key"] = next_key
+            data = self._call("sim_trade_history_order_list", args)
+            rows.extend(data.get("orders") or [])
+            page = data.get("pagination") or {}
+            next_key = str(page.get("next_key") or "")
+            if not page.get("has_more") or next_key in ("", "0"):
+                break
+        return rows
+
+    def _find_order(self, client_order_id: str) -> dict:
+        matches = [row for row in self._orders()
+                   if str(_pick(row, "text", "remark", "client_order_id") or "")
+                   == client_order_id]
+        if not matches:
+            raise BrokerError(f"order not found by client id {client_order_id!r} "
+                              "(gate 2 fallback: intent-ledger reconciliation)")
+        return matches[-1]
+
+    def _find_by_broker_id(self, broker_order_id: str) -> dict | None:
+        for row in self._orders():
+            if str(_pick(row, "order_id", "orderId", "id") or "") == broker_order_id:
+                return row
+        return None
+
+    def _map_state(self, row: dict) -> str:
+        status = _pick(row, "order_status", "status", "order_state")
+        try:
+            code = int(status)
+        except (TypeError, ValueError):
+            code = None
+        if code is not None and code in _NUM_STATE_MAP:
+            return _NUM_STATE_MAP[code]
+        return _STATE_MAP.get(str(status or "").upper(), "unknown")
+
+    def _row_to_status(self, row: dict, client_order_id: str) -> OrderStatus:
+        qty = _num(_pick(row, "qty", "quantity", "order_qty"))
+        filled = _num(_pick(row, "cum_qty", "dealt_qty", "filled_qty",
+                            "filled_quantity", "executed_qty"))
+        state = self._map_state(row)
+        if qty > 0 and filled >= qty:
+            state = "filled"
+        elif filled > 0 and state in ("submitted", "unknown"):
+            state = "partially_filled"
+        return OrderStatus(
+            client_order_id=client_order_id,
+            broker_order_id=str(_pick(row, "order_id", "orderId", "id") or ""),
+            state=state,
+            filled_qty=filled,
+            remaining_qty=max(qty - filled, 0.0),
+            avg_fill_price=_opt_num(_pick(row, "avg_fill_price", "dealt_avg_price",
+                                          "avg_price", "filled_avg_price")) or None,
+            fees=_opt_num(_pick(row, "fee", "total_fee", "fees")),
+            raw=row,
+        )
+
+    def get_order_status(self, client_order_id: str) -> OrderStatus:
+        return self._row_to_status(self._find_order(client_order_id), client_order_id)
+
+    def get_open_orders(self) -> list[OrderStatus]:
+        out = []
+        for row in self._orders():
+            status = self._row_to_status(
+                row, str(_pick(row, "text", "remark", "client_order_id") or ""))
+            if status.state in ("submitted", "partially_filled"):
+                out.append(status)
+        return out
+
+    def cancel_order(self, client_order_id: str) -> OrderStatus:
+        row = self._find_order(client_order_id)
+        order_id = str(_pick(row, "order_id", "orderId", "id"))
+        self._call("sim_trade_cancel_order", {
+            "acc_id": self._acc(), "market": self._market_or_fail(),
+            "order_id": order_id,
+        })
+        # The cancel response carries only order_id; the cancelled state is
+        # only visible on a fresh history read.
+        try:
+            return self.get_order_status(client_order_id)
+        except BrokerError:
+            return OrderStatus(client_order_id=client_order_id,
+                               broker_order_id=order_id, state="cancelled")
+
+    def cancel_order_by_broker_id(self, broker_order_id: str) -> OrderStatus:
+        self._call("sim_trade_cancel_order", {
+            "acc_id": self._acc(), "market": self._market_or_fail(),
+            "order_id": broker_order_id,
+        })
+        row = self._find_by_broker_id(broker_order_id)
+        if row is None:
+            return OrderStatus(client_order_id="", broker_order_id=broker_order_id,
+                               state="cancelled")
+        return self._row_to_status(
+            row, str(_pick(row, "text", "remark", "client_order_id") or ""))
+
+    def modify_order(self, client_order_id: str, quantity: float | None = None,
+                     limit_price: float | None = None) -> OrderStatus:
+        row = self._find_order(client_order_id)
+        qty = quantity if quantity is not None else _num(_pick(row, "qty", "quantity"))
+        price = (limit_price if limit_price is not None
+                 else _num(_pick(row, "price", "order_price")))
+        data = self._call("sim_trade_modify_order", {
+            "acc_id": self._acc(), "market": self._market_or_fail(),
+            "order_id": str(_pick(row, "order_id", "orderId", "id")),
+            "new_qty": _qty_str(qty), "new_price": _qty_str(price),
+        })
+        if _pick(data, "order_id", "orderId", "id"):
+            return self._row_to_status(data, client_order_id)
+        return self.get_order_status(client_order_id)
+
+    # -- account -----------------------------------------------------------------
+
+    def get_account(self) -> AccountInfo:
+        data = self._call("sim_trade_cash_info", {"acc_id": self._acc()})
+        cash = _num(_pick(data, "balance", "cash"))
+        return AccountInfo(
+            cash=cash,
+            equity=_num(_pick(data, "total_asset", "equity"), cash),
+            buying_power=_num(_pick(data, "max_power_long", "buying_power"), cash),
+            market_val=_num(_pick(data, "mv", "market_val")),
+        )
+
+    def get_positions(self) -> list[Position]:
+        data = self._call("sim_trade_position_list", {
+            "acc_id": self._acc(), "market": self._market_or_fail()})
+        out = []
+        for row in data.get("positions") or []:
+            qty = _num(_pick(row, "qty", "quantity", "current_qty", "position_qty"))
+            if qty == 0:
+                continue
+            out.append(Position(
+                ticker=_plain_ticker(str(_pick(row, "symbol", "code") or "")),
+                quantity=qty,
+                # the live paper backend names these `mv` / `profit` (observed
+                # 2026-11-17); market_val 0 would silently under-count the
+                # factor concentration cap for held names
+                market_val=_num(_pick(row, "market_val", "market_value", "mv")),
+                avg_cost=_num(_pick(row, "cost_price", "avg_cost", "average_cost")),
+                unrealized_pl=_num(_pick(row, "unrealized_profit", "pl_val",
+                                         "unrealized_pl", "profit")),
+            ))
+        return out
+
+    def get_market_state(self, d: date) -> SessionInfo | None:
+        # The endpoint reports the CURRENT state only; other dates belong to the
+        # local calendar table (S4), never to a fabricated broker answer.
+        if d != now_et().date():
+            return None
+        data = self._call("quote_market_state", {"code_list": [_us_code("NVDA")]})
+        rows = data.get("market_state_list") or []
+        if not rows:
+            return None
+        state = str(rows[0].get("market_state", "")).upper()
+        if state in _CLOSED_STATES:
+            return SessionInfo(d, is_open=False, source="broker")
+        if state in _OPEN_STATES:
+            return SessionInfo(d, is_open=True, open_et=REGULAR_OPEN,
+                               close_et=REGULAR_CLOSE, source="broker")
+        return None
+
+
+def build_transport(config, secrets) -> MoomooMCPClient:
+    """Build the live transport from the effective config + separate secrets."""
+    url = config.get("broker.mcp_url")
+    if not url:
+        raise BrokerError("broker.mcp_url is unset")
+    token = secrets.get("qoder_cloud.api_key")
+    if not token:
+        raise BrokerError(
+            "qoder_cloud.api_key is unset — the moomoo MCP proxy needs it as bearer token")
+    return MoomooMCPClient(
+        MCPClient(url, token),
+        acc_id=config.get("broker.paper_acc_id"),
+        market_id=config.get("broker.market_id", 100),
+    )

@@ -1,0 +1,203 @@
+# MooMoo paper trading bot — plain config.
+# Editable at any time; changes take effect on the next decision cycle.
+# Every decision snapshots the effective config (hash + values).
+# Secrets live in config/secrets.yaml — NEVER in this file, never in agent context.
+
+market:
+  timezone: America/New_York          # all session logic; never a fixed UTC offset
+  sessions:
+    regular: {open: "09:30", close: "16:00"}
+    pre_market: {open: "04:00", close: "09:30"}
+    after_hours: {open: "16:00", close: "20:00"}
+  allow_extended_hours: false         # orders regular-session only unless set
+  half_day_close: "13:00"
+
+universe:
+  tickers: [NVDA, AMD, GOOGL, MU, TSLA]
+  capital: 100000                      # must match broker.paper_acc_id stake (§16.1 control arm)
+
+trading:
+  long_only: true
+  order_types: [market, marketable_limit]
+  time_in_force: DAY
+  fractional_shares: auto             # auto = use only if S1 gate 3 passes
+
+broker:
+  # moomoo OpenAPI MCP connector (Qoder MCP proxy). Auth uses
+  # qoder_cloud.api_key from secrets.yaml; no OpenD daemon or local socket.
+  mcp_url: "https://mcp.qoder.com/api/v1/mcp/servers/mcp_srv_d64477a3462e97223409dc1d8336bd21faac3c7771d41353c494f6297c221951"
+  # The ONLY account this bot may trade: the Moomoo x Qoder AI Paper Trading
+  # Agent Challenge book (US market, $100k stake). Read once at connect, never
+  # re-read per cycle, so hot config edits cannot move orders to another book.
+  # The same login also holds a generic "US Margin Account [Paper Trading]"
+  # book; leaving this unset or wrong must fail closed, not default to it.
+  paper_acc_id: 5830191
+  market_id: 100                       # US margin/short paper market
+  reconnect_backoff_seconds: [1, 2, 5, 10, 30, 60]
+  rate_limits:                        # conservative until S1 gate 8 verifies real limits
+    order_calls_per_30s: 10
+    quote_calls_per_30s: 30
+    subscribe_max_tickers: 100
+
+state:
+  state_stale_seconds: 60             # stale snapshot blocks new entries
+
+features:
+  ma_windows: [5, 20]
+  volatility_window: 20
+  momentum_window: 10
+
+risk:
+  max_position_pct: 0.25
+  max_factor_pct: 0.40
+  factor_groups:
+    semis_ai_hardware: [NVDA, AMD, MU]
+    mega_cap_tech: [GOOGL, TSLA]
+  min_trade_notional: 50              # USD; no meaningless 1-share dust orders
+  daily_loss_stop_pct: 0.03           # from prior regular-session close (overnight gaps count)
+  max_drawdown_pct: 0.10              # kill switch; operator resumes
+  # §9.2–9.4 monitoring / decay / auto actions
+  half_life_hours:
+    news: 6
+    structural: 24
+  risk_retention_half_lives: 4
+  risk_single_cap: 0.6
+  tier_observe: 0.35
+  tier_reduce: 0.60
+  tier_close: 0.80
+  hysteresis_deescalate_below: 0.30
+  risk_persist_minutes: 30
+  risk_persist_minutes_close: 60
+  risk_escalation_windows: 3
+  risk_escalation_delta: 0.2
+  risk_reduce_fraction: 0.5
+  risk_action_cooldown_minutes: 30
+  max_auto_actions_per_day: 6
+  max_auto_closes_per_day: 3
+  hard_event_severity: 0.9
+  portfolio_monitor:
+    drawdown_bands: [0.02, 0.05, 0.10]     # from peak equity
+    day_pnl_bands: [0.015, 0.03]           # from prior close, both directions
+    rearm_margin: 0.005                    # hysteresis before re-firing a band
+
+priority:
+  weights:
+    w_relevance: 0.20
+    w_importance: 0.30
+    w_category: 0.15
+    w_source: 0.10
+    w_novelty: 0.15
+    w_uncertainty: 0.10
+  priority_immediate: 0.75
+  priority_floor: 0.25
+  category_weight:
+    earnings: 0.9
+    guidance: 0.9
+    product: 0.6
+    macro: 0.7
+    legal: 0.7
+    personnel: 0.4
+    commentary: 0.2
+    other: 0.3
+  source_reliability:
+    sec_filing: 1.0
+    earnings_release: 0.95
+    major_wire: 0.8
+    news: 0.6
+    macro_official: 0.9
+    x: 0.3
+    reddit: 0.25
+    unknown: 0.4
+
+triggers:
+  news_settle_seconds: 900
+  news_settle_max_seconds: 3600
+  cluster_similarity: 0.6
+  cluster_window_hours: 12
+  max_concurrent_cycles: 2
+  gap_alert_pct: 0.05
+
+laya:
+  laya_escalation_hours: 8
+  entities:                           # configured entity match list (aliases included)
+    NVDA: [NVDA, Nvidia, NVIDIA]
+    AMD: [AMD, "Advanced Micro Devices"]
+    GOOGL: [GOOGL, GOOG, Google, Alphabet]
+    MU: [MU, Micron]
+    TSLA: [TSLA, Tesla]
+  category_keywords:
+    earnings: [earnings, revenue, EPS, "quarterly results", beat, miss]
+    guidance: [guidance, outlook, forecast, raises, lowers, withdraws]
+    product: [launch, unveils, chip, GPU, datacenter, product]
+    macro: [CPI, inflation, Fed, "interest rates", tariffs, jobs, GDP]
+    legal: [lawsuit, SEC, antitrust, settlement, fraud, subpoena]
+    personnel: [CEO, CFO, resigns, appointed, layoffs]
+  high_reliability_sources: [sec_filing, earnings_release, macro_official]
+
+interpretation:
+  interpret_max_tokens: 4000
+  enrich_backlog_threshold: 20
+  enrich_fanout: 4
+  macro_fanout_min_tickers: 3
+  child_evidence_budget: 10
+  child_timeout_seconds: 120
+  batch_token_budget: 100000
+
+execution:
+  decision_ttl_seconds: 1800
+  overnight_ttl_grace_seconds: 300
+  max_adverse_move_pct: 0.015
+  order_timeout_seconds: 300
+  partial_fill_policy: cancel_remainder
+  partial_fill_grace_seconds: 60
+
+budgets:
+  daily_token_budget: 2000000
+  monthly_token_budget: 30000000
+  per_cycle_token_budget: 150000
+  governor_demote_fraction: 0.8       # at 80%: demote fast lane, restrict critic, fanout->1
+  agent_retries: 2
+  schema_repairs: 1
+  critic_revisions: 1
+  agent_timeout_seconds: 180
+
+feeds:
+  sec_filings: true
+  earnings: true
+  news: true
+  macro: true
+  x: false                            # optional; missing social data never blocks anything
+  reddit: false
+  poll_interval_seconds: 60
+  sec_forms: [8-K, 10-K, 10-Q]
+  news_urls: ["https://news.google.com/rss/search?q={ticker}%20stock&hl=en-US&gl=US&ceid=US:en"]
+  earnings_urls: []                   # optional primary-source earnings RSS/Atom
+  macro_urls: ["https://www.federalreserve.gov/feeds/press_releases.xml"]
+
+reviews:
+  schedule_et: ["08:00", "12:30", "15:30"]   # stored as ET + resolved UTC instant
+
+notifications:
+  liveness_alert_minutes: 60
+  operator_timezone: Asia/Singapore
+  telegram_enabled: false             # token/chat id in secrets.yaml
+
+measurement:
+  min_decisions: 100
+  min_trading_days: 60
+  control_spy_arm: true
+  digest_weekday: 5                   # Friday
+  fee_model: broker                   # paper fees as reported; zero fees stated as limitation
+
+agents:                               # each role: editable prompt + model (QCA agent ids in secrets)
+  orchestrator: {model: default, prompt_version: v1}
+  news_macro_analyst: {model: default, prompt_version: v1}
+  fundamental_analyst: {model: default, prompt_version: v1}
+  technical_view: {enabled: false, model: default, prompt_version: v1}
+  portfolio_manager: {model: default, prompt_version: v1}
+  research_decision: {model: default, prompt_version: v1}
+  critic: {scope: exposure_changing, model: default, prompt_version: v1}
+  interpretation: {model: default, prompt_version: v1}
+
+store:
+  path: data/evidence.sqlite3

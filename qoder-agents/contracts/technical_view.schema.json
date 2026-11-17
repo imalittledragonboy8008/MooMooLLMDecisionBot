@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "moomoo-bot/technical_view",
+  "title": "Optional technical view (§7)",
+  "description": "Read-only research on the supplied feature snapshot; cites the feature record id supplied as features_id. Never proposes trades.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["ticker", "trend", "vwap_read", "momentum_read", "evidence_ids", "confidence"],
+  "properties": {
+    "ticker": {"type": "string", "minLength": 1},
+    "trend": {"enum": ["up", "down", "sideways"]},
+    "vwap_read": {"type": "string"},
+    "momentum_read": {"type": "string"},
+    "evidence_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "confidence": {"type": "number", "minimum": 0, "maximum": 1}
+  }
+}

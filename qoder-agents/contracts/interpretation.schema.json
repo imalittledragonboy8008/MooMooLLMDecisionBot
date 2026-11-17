@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "moomoo-bot/interpretation",
+  "title": "Stage-2 interpretation output (§2)",
+  "description": "Fields the interpretation agent returns; the application stamps ticker linkage, source_item_id and extraction_id. relevant is continuous in [0,1]; booleans are accepted only as legacy shorthand (true=1.0, false=0.0).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["relevant", "sentiment", "category", "thesis_impact", "importance", "uncertainty", "abstain"],
+  "properties": {
+    "relevant": {
+      "anyOf": [
+        {"type": "number", "minimum": 0, "maximum": 1},
+        {"type": "boolean"}
+      ]
+    },
+    "sentiment": {"enum": ["bullish", "bearish", "neutral"]},
+    "category": {"enum": ["earnings", "guidance", "product", "macro", "legal", "personnel", "commentary", "other"]},
+    "thesis_impact": {"enum": ["supports", "contradicts", "no_effect"]},
+    "importance": {"type": "number", "minimum": 0, "maximum": 1},
+    "supporting_evidence": {"type": "array", "items": {"type": "string"}},
+    "uncertainty": {"type": "number", "minimum": 0, "maximum": 1},
+    "abstain": {"type": "boolean"},
+    "reasoning_summary": {"type": "string"},
+    "event_time": {
+      "description": "Event/published time read from the item, ISO-8601 UTC, or null when the item carries none.",
+      "type": ["string", "null"]
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "REPLACE_ROLE_NAME",
+  "model": "default",
+  "description": "Read-only structured worker for the MooMoo paper-trading pipeline.",
+  "system": "You are the REPLACE_ROLE_NAME worker. Follow the bound skill exactly. Return only the task's JSON contract. Never place orders, edit configuration, or invent evidence.",
+  "tools": [],
+  "skills": [
+    {
+      "type": "custom",
+      "skill_id": "REPLACE_SKILL_ID",
+      "version": 1
+    }
+  ]
+}
