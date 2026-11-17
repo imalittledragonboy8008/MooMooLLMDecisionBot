@@ -134,6 +134,19 @@ def _coerce_bool(value: Any) -> Any:
     return value
 
 
+def _coerce_relevance(value: Any) -> Any:
+    """Relevance is a continuous float in [0,1]. Legacy bools and their string
+    spellings map to 1.0/0.0; anything else is left for schema validation."""
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if isinstance(value, str):
+        if value.strip().lower() in _TRUE:
+            return 1.0
+        if value.strip().lower() in _FALSE:
+            return 0.0
+    return value
+
+
 def _num(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
@@ -182,15 +195,17 @@ class EvalHarness:
         if not isinstance(raw, dict):
             return None, f"invalid output: expected object, got {type(raw).__name__}"
         fields = dict(raw)
-        for key in ("relevant", "abstain"):
-            if key in fields:
-                fields[key] = _coerce_bool(fields[key])
+        if "abstain" in fields:
+            fields["abstain"] = _coerce_bool(fields["abstain"])
+        if "relevant" in fields:
+            fields["relevant"] = _coerce_relevance(fields["relevant"])
         if fields.get("supporting_evidence") is None:
             fields["supporting_evidence"] = []
         if fields.get("reasoning_summary") is None:
             fields["reasoning_summary"] = ""
         keys = ("relevant", "sentiment", "category", "thesis_impact", "importance",
-                "supporting_evidence", "uncertainty", "abstain", "reasoning_summary")
+                "supporting_evidence", "uncertainty", "abstain", "reasoning_summary",
+                "event_time")
         try:
             Interpretation(ticker=ticker or "UNKNOWN", source_item_id="pending",
                            **{k: fields.get(k) for k in keys}).validate()

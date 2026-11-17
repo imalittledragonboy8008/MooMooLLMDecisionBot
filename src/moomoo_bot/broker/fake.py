@@ -7,15 +7,18 @@ both outcomes of each S1 verification gate before the live probe runs.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime
 
 from ..calendar import MarketCalendar, SessionInfo
-from ..clock import now_utc
+from ..clock import ET, now_utc
 from .types import (
     AccountInfo,
+    Bar,
     BrokerError,
     InstrumentInfo,
     NotConnectedError,
+    OrderBook,
     OrderRequest,
     OrderStatus,
     Position,
@@ -36,6 +39,8 @@ class FakeBroker:
         supports_extended_hours: bool = False,
         supports_modify: bool = True,
         instruments: dict[str, dict] | None = None,
+        spread_bps: float = 5.0,
+        now=None,
     ):
         self._cash = cash
         self._prices = prices or {"NVDA": 100.0, "AMD": 120.0, "GOOGL": 170.0,
@@ -53,6 +58,12 @@ class FakeBroker:
         self.submit_count = 0
         self._instruments = instruments or {}
         self.instrument_info_fails = False
+        self._bars: dict[str, list[Bar]] = {}
+        self._books: dict[str, tuple[float | None, float | None]] = {}
+        self.spread_bps = spread_bps
+        self.kline_fails = False
+        self.order_book_fails = False
+        self._now = now or now_utc
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -113,6 +124,59 @@ class FakeBroker:
             ))
         return out
 
+    # -- intraday bars (plan P1) ---------------------------------------------------
+
+    def set_bars(self, ticker: str, bars: list[Bar]) -> None:
+        """Seed the kline history. `completed` is recomputed on read against the
+        fake clock, exactly as the live transport does against the exchange."""
+        self._bars[ticker] = sorted(bars, key=lambda b: b.end)
+
+    def add_bar(self, ticker: str, bar: Bar) -> None:
+        self._bars.setdefault(ticker, []).append(bar)
+        self._bars[ticker].sort(key=lambda b: b.end)
+
+    def set_order_book(self, ticker: str, bid: float | None, ask: float | None) -> None:
+        self._books[ticker] = (bid, ask)
+
+    def _completed(self, bar: Bar) -> Bar:
+        return replace(bar, completed=bar.end <= self._now())
+
+    def get_cur_bars(self, ticker: str, num: int = 30, *, autype: int = 1,
+                     extended_time: int = 0) -> list[Bar]:
+        self._require_up()
+        if self.kline_fails:
+            raise BrokerError("kline unavailable")
+        bars = self._bars.get(ticker)
+        if bars is None:
+            raise BrokerError(f"no kline history for {ticker}")
+        return [self._completed(b) for b in bars[-max(1, int(num)):]]
+
+    def get_history_bars(self, ticker: str, *, end: date, start: date | None = None,
+                         num: int = 370, autype: int = 1,
+                         extended_time: int = 0) -> list[Bar]:
+        self._require_up()
+        if self.kline_fails:
+            raise BrokerError("kline unavailable")
+        bars = self._bars.get(ticker)
+        if bars is None:
+            raise BrokerError(f"no kline history for {ticker}")
+        out = [b for b in bars
+               if b.end.astimezone(ET).date() <= end
+               and (start is None or b.end.astimezone(ET).date() >= start)]
+        return [self._completed(b) for b in out[-max(1, int(num)):]]
+
+    def get_order_book(self, ticker: str) -> OrderBook:
+        self._require_up()
+        if self.order_book_fails:
+            raise BrokerError("order book unavailable")
+        if ticker not in self._prices:
+            raise BrokerError(f"no quote for {ticker}")
+        bid, ask = self._books.get(ticker, (None, None))
+        if bid is None and ask is None:
+            half = self._prices[ticker] * self.spread_bps / 20_000.0
+            bid, ask = self._prices[ticker] - half, self._prices[ticker] + half
+        return OrderBook(ticker=ticker, bid=bid, ask=ask, timestamp=self._now())
+
     # -- orders ------------------------------------------------------------------
 
     def submit_order(self, req: OrderRequest) -> OrderStatus:
@@ -150,10 +214,19 @@ class FakeBroker:
             fill = (req.side == "buy" and req.limit_price >= price) or (
                 req.side == "sell" and req.limit_price <= price)
         if fill:
-            self._fill(order, price)
+            exec_price = self.execution_price(req, price)
+            if exec_price is None:
+                order["state"] = "accepted"  # marketable at the quote, not at the book
+            else:
+                self._fill(order, exec_price)
         else:
             order["state"] = "accepted"
         return self._status(order)
+
+    def execution_price(self, req: OrderRequest, price: float) -> float | None:
+        """Fill price once an order is marketable; None rests it instead. The
+        fake fills at the quote — the replay harness crosses the spread here."""
+        return price
 
     def _fill(self, order: dict, price: float) -> None:
         req: OrderRequest = order["req"]

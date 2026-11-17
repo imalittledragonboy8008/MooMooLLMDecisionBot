@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -40,6 +40,17 @@ class ValidationResult:
     repairable: bool = False  # schema-invalid: one repair attempt is allowed
 
 
+@dataclass(frozen=True)
+class FactorGroup:
+    """A concentration group and the cap that binds it. Static groups come from
+    risk.factor_groups; dynamic ones (correlation clusters, sectors) arrive
+    through an injected provider and are enforced by the SAME code path."""
+
+    name: str
+    members: tuple[str, ...]
+    max_weight: float
+
+
 def coerce_proposal(raw: dict[str, Any]) -> Proposal:
     kwargs = {k: raw.get(k) for k in _PROPOSAL_FIELDS}
     if kwargs["cited_evidence_ids"] is None:
@@ -50,12 +61,16 @@ def coerce_proposal(raw: dict[str, Any]) -> Proposal:
 class ProposalValidator:
     def __init__(self, store: EvidenceStore, config: ConfigSnapshot,
                  portfolio: PortfolioState, calendar: MarketCalendar, *,
-                 now: Callable[[], datetime] = now_utc):
+                 now: Callable[[], datetime] = now_utc,
+                 extra_factors: Callable[[], Iterable[FactorGroup]] | None = None,
+                 entry_gate: Callable[[str], str | None] | None = None):
         self._store = store
         self._config = config
         self._portfolio = portfolio
         self._calendar = calendar
         self._now = now
+        self._extra_factors = extra_factors
+        self._entry_gate = entry_gate
         self._competition = CompetitionGuard(store, calendar, config, now=now)
         self._stale_seconds = config.get("state.state_stale_seconds", 60)
         self._max_position = config.get("risk.max_position_pct", 0.25)
@@ -277,6 +292,12 @@ class ProposalValidator:
                 repairable=True)
 
         if order["side"] == "buy":
+            # the bot's own rank gate fires before the competition wall: only a
+            # confirmed top-5 name may add risk. Exits never reach this branch.
+            if self._entry_gate is not None:
+                blocked = self._entry_gate(proposal.ticker)
+                if blocked:
+                    return ValidationResult(False, [f"entry gate: {blocked}"])
             if not self._portfolio.entries_allowed():
                 return ValidationResult(False, ["entries blocked: gateway down or stale state"])
             if self.daily_loss_blocked(snapshot):
@@ -301,9 +322,9 @@ class ProposalValidator:
                 return ValidationResult(False, [
                     f"competition: single-stock exposure would exceed "
                     f"{self._competition.rules.max_single_stock_pct:.0%}"])
-            if self._factor_cap_breach(proposal.ticker, proposal.target_weight, snapshot):
-                return ValidationResult(False, [
-                    f"factor concentration cap {self._max_factor:.0%} breached"])
+            breach = self.factor_breach(proposal.ticker, proposal.target_weight, snapshot)
+            if breach:
+                return ValidationResult(False, [f"factor concentration cap breached: {breach}"])
             reserve = self._competition.cost_reserve(order["notional"])
             needed = order["notional"] + reserve
             if needed > snapshot.account.cash + sells_proceeds:
@@ -320,25 +341,31 @@ class ProposalValidator:
                 return ValidationResult(False, ["long-only: sell exceeds position"])
         return ValidationResult(True, orders=[order])
 
-    def _factor_cap_breach(self, ticker: str, target_weight: float,
-                           snapshot: PortfolioSnapshot) -> bool:
+    def _factor_groups_now(self) -> list[FactorGroup]:
+        groups = [FactorGroup(name, tuple(members), self._max_factor)
+                  for name, members in self._factor_groups.items()]
+        if self._extra_factors is not None:
+            groups.extend(self._extra_factors())
+        return groups
+
+    def factor_breach(self, ticker: str, target_weight: float,
+                      snapshot: PortfolioSnapshot) -> str | None:
+        """Entries only: the sell branch never calls this, so no concentration
+        cap can block an exit. The first binding group is the reported reason.
+        Public because execution re-checks it at submission: holdings and equity
+        move between validation and the broker call."""
         equity = snapshot.account.equity
         if equity <= 0:
-            return True
-        for group in self._factor_groups.values():
-            if ticker not in group:
+            return "equity unavailable"
+        held = {p.ticker: p.market_val / equity for p in snapshot.positions}
+        for group in self._factor_groups_now():
+            if ticker not in group.members:
                 continue
-            weight = 0.0
-            for member in group:
-                if member == ticker:
-                    weight += target_weight
-                else:
-                    pos = next((p for p in snapshot.positions if p.ticker == member), None)
-                    if pos:
-                        weight += pos.market_val / equity
-            if weight > self._max_factor + 1e-9:
-                return True
-        return False
+            weight = target_weight + sum(w for t, w in held.items()
+                                         if t != ticker and t in group.members)
+            if weight > group.max_weight + 1e-9:
+                return f"{group.name} would reach {weight:.1%} (cap {group.max_weight:.1%})"
+        return None
 
     def validate_with_repair(self, raw: Any, decision_id: str,
                              decision_started_at: datetime,

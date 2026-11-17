@@ -185,7 +185,9 @@ def test_string_booleans_are_coerced():
     report = _harness_with(payload).run()
     record = report["records"][0]
     assert record["combined"] is not None
-    assert record["combined"]["abstain"] is False and record["combined"]["relevant"] is True
+    # relevance is continuous: the legacy "true" spelling reads as 1.0
+    assert record["combined"]["abstain"] is False
+    assert record["combined"]["relevant"] == 1.0
 
 
 def test_extraction_sentence_and_context_metrics(harness):

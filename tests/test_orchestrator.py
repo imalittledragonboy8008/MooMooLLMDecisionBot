@@ -230,6 +230,22 @@ def test_budget_exhausted_no_new_cycle(env):
     assert ("research_decision", "propose") not in e["transport"].calls
 
 
+def test_budget_exhausted_still_handles_safety_critical_cycle(env):
+    e = env
+    e["ledger"].debit(2000000)  # 100% of daily budget
+    cycle = CycleInput(cycle_id="c-safety", ticker="NVDA", lane="fast",
+                       interpretation_ids=[e["iid"]], source_item_ids=[e["sid"]],
+                       triggers=[{"kind": "hard_event", "event_type": "halt",
+                                  "safety_critical": True}])
+    e["orch"].run(cycle)
+    did = e["store"].query(type="decision", limit=1)[0].id
+    reasons = [t.payload.get("reason", "") for t in
+               e["store"].query(type="decision_transition", subject=did, limit=100)]
+    # the governor's blanket drop must not swallow a halt: the cycle is attempted
+    assert not any("no new cycles" in r for r in reasons)
+    assert e["triggers"].demote_fast_lane is True  # demotion still armed for news
+
+
 def test_governor_demotes_at_80_percent(env):
     e = env
     e["ledger"].debit(int(2000000 * 0.8))

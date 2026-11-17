@@ -469,11 +469,14 @@ class RiskEngine:
         return fired
 
     def _dispatch_pm(self, snap, R: float, event: dict, now: datetime) -> bool:
+        candidates = list(dict.fromkeys([p.ticker for p in snap.positions if p.quantity > 0]
+                                        + self._tickers))
         context = {"portfolio": {"equity": snap.account.equity, "cash": snap.account.cash,
                                  "positions": [{"ticker": p.ticker, "quantity": p.quantity,
                                                 "market_val": p.market_val} for p in snap.positions],
                                  "state_version": snap.state_version},
-                   "risk_level": R, "threshold_event": event}
+                   "risk_level": R, "threshold_event": event,
+                   "candidate_tickers": candidates}
         if self._client is None:
             self._notify(f"portfolio threshold {event} (R={R:.2f}) — PM agent unconfigured")
             return True
@@ -487,8 +490,14 @@ class RiskEngine:
             return False
         if result.get("investigate"):
             reason = result.get("reason", "PM requested investigation")
-            ticker = result.get("ticker") or (self._tickers[0] if self._tickers else "portfolio")
-            if self._triggers is not None:
+            ticker = result.get("ticker")
+            if ticker not in candidates:
+                # the agent's ticker is never trusted to name a cycle: an
+                # off-list or "portfolio" answer falls back to an app-known name
+                if ticker and ticker != "portfolio":
+                    log.warning("PM returned ticker %r outside candidate_tickers — ignored", ticker)
+                ticker = candidates[0] if candidates else None
+            if ticker is not None and self._triggers is not None:
                 self._triggers.request_cycle(ticker, {"kind": "pm_review", "reason": reason,
                                                       "threshold_event": event})
             self._notify(f"portfolio threshold {event}: PM investigating — {reason}")

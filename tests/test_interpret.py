@@ -8,6 +8,7 @@ from moomoo_bot.interpret import (
     BudgetLedger,
     InterpretationWorker,
     QcaClient,
+    _coerce_interpretation,
     chunk_text,
     estimate_tokens,
     reduce_chunks,
@@ -42,7 +43,7 @@ def make_config(**over):
 
 
 def valid_fields(**over):
-    return {"relevant": True, "sentiment": "bullish", "category": "earnings",
+    return {"relevant": 1.0, "sentiment": "bullish", "category": "earnings",
             "thesis_impact": "supports", "importance": 0.8,
             "supporting_evidence": ["NVDA beat revenue estimates."],
             "uncertainty": 0.2, "abstain": False,
@@ -169,6 +170,77 @@ def test_reduce_rules_deterministic():
     assert [o["chunk"] for o in merged["chunk_offsets"]] == [0, 1]
     all_abstain = reduce_chunks([valid_fields(abstain=True)] * 3, chunks)
     assert all_abstain["abstain"] is True
+
+
+def test_reduce_takes_maximum_chunk_relevance():
+    chunks = [{"chunk": i, "start": i * 10, "end": i * 10 + 10} for i in range(3)]
+    results = [valid_fields(relevant=0.2), valid_fields(relevant=0.9),
+               valid_fields(relevant=0.5)]
+    merged = reduce_chunks(results, chunks)
+    assert merged["relevant"] == 0.9
+    assert reduce_chunks(results, chunks) == merged  # deterministic
+
+
+def test_reduce_relevance_generalises_legacy_boolean_or():
+    chunks = [{"chunk": i, "start": i * 10, "end": i * 10 + 10} for i in range(2)]
+    mixed = reduce_chunks([valid_fields(relevant=False), valid_fields(relevant=True)], chunks)
+    assert mixed["relevant"] == 1.0
+    none = reduce_chunks([valid_fields(relevant=False)] * 2, chunks)
+    assert none["relevant"] == 0.0
+
+
+def test_reduce_all_abstain_has_zero_relevance_and_no_event_time():
+    chunks = [{"chunk": 0, "start": 0, "end": 10}]
+    merged = reduce_chunks([valid_fields(abstain=True)], chunks)
+    assert merged["abstain"] is True
+    assert merged["relevant"] == 0.0
+    assert merged["event_time"] is None
+
+
+def test_reduce_event_time_takes_earliest_valid():
+    chunks = [{"chunk": i, "start": i * 10, "end": i * 10 + 10} for i in range(3)]
+    results = [valid_fields(event_time="2026-11-16T15:00:00Z"),
+               valid_fields(event_time="2026-11-16T14:00:00Z"),
+               valid_fields(event_time=None)]
+    assert reduce_chunks(results, chunks)["event_time"] == "2026-11-16T14:00:00Z"
+
+
+def test_reduce_skips_unparseable_event_time():
+    chunks = [{"chunk": i, "start": i * 10, "end": i * 10 + 10} for i in range(2)]
+    results = [valid_fields(event_time="garbage"),
+               valid_fields(event_time="2026-11-16T14:00:00Z")]
+    assert reduce_chunks(results, chunks)["event_time"] == "2026-11-16T14:00:00Z"
+
+
+def test_coerce_interpretation_threads_event_time_and_continuous_relevance():
+    fields, err = _coerce_interpretation(
+        valid_fields(relevant=0.4, event_time="2026-11-16T14:00:00Z"), "NVDA")
+    assert err is None
+    assert fields["relevant"] == 0.4
+    assert fields["event_time"] == "2026-11-16T14:00:00Z"
+    fields, err = _coerce_interpretation(valid_fields(), "NVDA")
+    assert err is None and fields["event_time"] is None
+
+
+@pytest.mark.parametrize("over", [{"relevant": 1.4}, {"relevant": float("nan")},
+                                  {"relevant": "high"},
+                                  {"event_time": "2026-11-16T14:00:00"},
+                                  {"event_time": "yesterday"}])
+def test_coerce_interpretation_rejects_invalid_values(over):
+    fields, err = _coerce_interpretation(valid_fields(**over), "NVDA")
+    assert err is not None and fields == {}
+
+
+def test_worker_stores_event_time_and_float_relevance(env):
+    store, config, laya, transport, worker, _ = env
+    transport.results = [valid_fields(relevant=0.4, event_time="2026-11-16T14:00:00Z")]
+    rec = add_item(store, laya)
+    interp = store.get(worker.interpret_item(rec))
+    assert interp.payload["relevant"] == 0.4
+    assert interp.payload["event_time"] == "2026-11-16T14:00:00Z"
+    # the bitemporal envelope is untouched: receipt time is still the store's own
+    assert interp.recorded_at is not None
+    assert interp.effective_at is not None
 
 
 def test_fanout_bounds_enforced_by_application(env):

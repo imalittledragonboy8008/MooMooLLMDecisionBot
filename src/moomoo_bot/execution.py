@@ -113,7 +113,7 @@ class ExecutionEngine:
         did = create_decision(self._store, producer=producer,
                               trigger={"kind": priority, "reason": reason},
                               config_snapshot=self._config.as_dict(),
-                              evidence_ids=[], ticker=ticker)
+                              evidence_ids=[], ticker=ticker, recorded_at=self._now())
         for state in ("validated", "risk_checked", "approved"):
             self._transition(did,state, actor=producer,
                               reason=f"deterministic exit: {reason}")
@@ -317,9 +317,9 @@ class ExecutionEngine:
                                f"max_adverse_move_pct — stale decision abandoned, not force-fit")
             return "adverse_move"
 
-        # Re-check the competition caps at submission: equity, holdings and the
-        # daily order count all move between validation and here. Exits skip this
-        # entirely — a cap must never trap a risk-reducing order (§9.4).
+        # Re-check the caps at submission: equity, holdings and the daily order
+        # count all move between validation and here. Exits skip this entirely —
+        # a cap must never trap a risk-reducing order (§9.4).
         if is_entry:
             if not self._competition.order_budget_available():
                 self._abandon(did, "competition: daily executed-order cap reached")
@@ -330,6 +330,17 @@ class ExecutionEngine:
             if self._competition.single_stock_breach(ticker, snapshot, quantity * quote.price):
                 self._abandon(did, "competition: single-stock ceiling breached")
                 return "competition_single_stock"
+            equity = snapshot.account.equity
+            target = proposal.payload.get("target_weight") if proposal is not None else None
+            if target is None:
+                # factor_breach wants the TOTAL post-trade weight, not the delta
+                held = next((p.market_val for p in snapshot.positions
+                             if p.ticker == ticker), 0.0)
+                target = (held + quantity * quote.price) / equity if equity > 0 else 0.0
+            breach = self._validator.factor_breach(ticker, float(target), snapshot)
+            if breach:
+                self._abandon(did, f"concentration cap breached at submission: {breach}")
+                return "factor_cap"
 
         if not self._calendar.is_regular_session(now) and not self._extended:
             if side == "sell":
@@ -352,7 +363,7 @@ class ExecutionEngine:
                       "side": "sell", "quantity": quantity, "order_type": "market",
                       "initial_state": "created", "queued_moo": True, "attempt": attempt,
                       "priority": item.get("priority")},
-            producer="execution", subject=coid,
+            producer="execution", subject=coid, recorded_at=self._now(),
             links=[{"rel": "decision", "id": did}])
         self._moo_queue.append({"decision_id": did, "order_id": oid, "ticker": ticker,
                                 "quantity": quantity, "client_order_id": coid,
@@ -424,6 +435,7 @@ class ExecutionEngine:
         # write-ahead: flushed (synchronous=FULL) BEFORE any broker call (§10.1)
         intent_id = self._store.append("order_intent", intent.to_payload(),
                                        producer="execution", subject=coid,
+                                       recorded_at=self._now(),
                                        links=[{"rel": "decision", "id": did}])
         if order_id is None:
             order_id = self._store.append(
@@ -432,7 +444,7 @@ class ExecutionEngine:
                           "limit_price": limit_price, "intent_id": intent_id,
                           "initial_state": "created", "queued_moo": False,
                           "priority": item.get("priority")},
-                producer="execution", subject=coid,
+                producer="execution", subject=coid, recorded_at=self._now(),
                 links=[{"rel": "decision", "id": did}, {"rel": "intent", "id": intent_id}])
         self._transition(did,"submitted", actor="execution",
                           reason=f"intent {intent_id} flushed, submitting attempt {attempt}")

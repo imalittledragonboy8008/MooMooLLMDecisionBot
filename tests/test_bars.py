@@ -1,0 +1,566 @@
+"""P1 tests: completed-bars-only, staleness, the kline wrapper against both the
+fake broker and the live-captured payload shape, and additive schema invariants.
+"""
+
+from datetime import date, datetime, timedelta
+
+import pytest
+
+from moomoo_bot.bars import (
+    BarRecorder,
+    bar_from_payload,
+    bar_record_id,
+    bar_to_payload,
+    in_regular_session,
+    is_stale,
+)
+from moomoo_bot.baskets import BasketManager, BasketSnapshot, resolve_baskets_path
+from moomoo_bot.broker.moomoo_mcp import MoomooMCPClient
+from moomoo_bot.broker.session import BrokerSession
+from moomoo_bot.broker.types import Bar, BrokerError, InstrumentInfo, OrderBook
+from moomoo_bot.calendar import MarketCalendar
+from moomoo_bot.clock import ET, UTC, parse_utc
+from moomoo_bot.competition import CompetitionRules
+from moomoo_bot.config import ConfigError
+from moomoo_bot.eligibility import evaluate_eligibility, execution_cost_bps
+from moomoo_bot.store.schemas import RECORD_TYPES, SchemaError
+from helpers import (
+    BASKETS_PATH,
+    DAY,
+    HALF_DAY,
+    bar,
+    config_with,
+    fake_session,
+    session_bars,
+    store,
+)
+
+NOW = DAY.replace(hour=16, minute=0)  # regular close: every bar of the day is complete
+LEGACY_TYPES = (
+    "feed_item", "extraction", "interpretation", "feature_snapshot",
+    "risk_observation", "risk_resolution", "proposal", "decision",
+    "decision_transition", "order_intent", "order", "order_transition",
+    "thesis", "thesis_update", "quote",
+)
+
+
+def recorder(st=None, cfg=None, fake=None, now=NOW):
+    from moomoo_bot.broker.fake import FakeBroker
+
+    st = st if st is not None else store()
+    fake = fake if fake is not None else FakeBroker(now=lambda: now)
+    session, fake = fake_session(fake)
+    rec = BarRecorder(st, session, cfg or config_with(), MarketCalendar(),
+                      now=lambda: now)
+    return rec, st, fake
+
+
+# -- completed bars only --------------------------------------------------------
+
+def test_forming_bar_is_never_recorded():
+    now = DAY.replace(hour=10, minute=0)
+    rec, st, fake = recorder(now=now)
+    bars = session_bars("NVDA", DAY)[:3]  # ends 09:45, 10:00, 10:15
+    fake.set_bars("NVDA", bars)
+    fetched = fake.get_cur_bars("NVDA", 3)
+    assert [b.completed for b in fetched] == [True, True, False]
+    written = rec.record("NVDA", fetched, now=now)
+    assert [b.end.hour * 60 + b.end.minute for b in written] == [9 * 60 + 45, 10 * 60]
+    assert all(b.end <= now for b in rec.completed("NVDA", now=now))
+    assert st.query(type="bar", subject="NVDA", limit=100).__len__() == 2
+
+
+def test_forming_bar_cannot_be_smuggled_in_with_completed_true():
+    now = DAY.replace(hour=10, minute=0)
+    rec, st, _ = recorder(now=now)
+    forming = bar("NVDA", now + timedelta(minutes=15), completed=True)
+    assert rec.record("NVDA", [forming], now=now) == []
+    assert rec.completed("NVDA", now=now) == []
+
+
+def test_completed_reads_are_bounded_by_now():
+    rec, st, _ = recorder()
+    rec.record("NVDA", session_bars("NVDA", DAY), now=NOW)
+    midday = DAY.replace(hour=12, minute=0)
+    bars = rec.completed("NVDA", now=midday)
+    assert bars and bars[-1].end <= midday
+    assert [b.end for b in bars] == sorted(b.end for b in bars)
+
+
+def test_stale_bar_is_readable_but_not_fresh():
+    rec, st, _ = recorder()
+    rec.record("NVDA", session_bars("NVDA", DAY), now=NOW)
+    assert rec.fresh("NVDA", now=NOW) is not None
+    max_age = rec.max_age_seconds
+    later = NOW + timedelta(seconds=max_age + 1)
+    assert rec.latest("NVDA", now=later) is not None
+    assert rec.fresh("NVDA", now=later) is None
+    assert is_stale(rec.latest("NVDA", now=later), later, max_age)
+
+
+def test_only_regular_session_bars_are_kept():
+    rec, st, _ = recorder()
+    pre = bar("NVDA", DAY.replace(hour=9, minute=15))
+    post = bar("NVDA", DAY.replace(hour=16, minute=30))
+    regular = bar("NVDA", DAY.replace(hour=10, minute=0))
+    assert not in_regular_session(pre, MarketCalendar())
+    assert not in_regular_session(post, MarketCalendar())
+    written = rec.record("NVDA", [pre, regular, post], now=NOW)
+    assert [b.end for b in written] == [regular.end]
+
+
+def test_half_day_close_is_respected():
+    rec, st, _ = recorder()
+    bars = session_bars("NVDA", HALF_DAY)
+    assert bars[-1].end == HALF_DAY.replace(hour=13, minute=0)
+    late = bar("NVDA", HALF_DAY.replace(hour=15, minute=0))
+    written = rec.record("NVDA", [*bars, late], now=HALF_DAY.replace(hour=16))
+    assert late not in written
+    assert len(written) == len(bars) == 14
+
+
+def test_wrong_period_is_not_recorded():
+    rec, _, _ = recorder()
+    five = bar("NVDA", DAY.replace(hour=10, minute=0), minutes=5)
+    assert rec.record("NVDA", [five], now=NOW) == []
+
+
+# -- persistence: additive, idempotent, restart-safe ------------------------------
+
+def test_rerecording_the_same_window_is_idempotent():
+    rec, st, _ = recorder()
+    bars = session_bars("NVDA", DAY)
+    assert len(rec.record("NVDA", bars, now=NOW)) == 26
+    assert rec.record("NVDA", bars, now=NOW) == []
+    assert len(st.query(type="bar", subject="NVDA", limit=1000)) == 26
+
+
+def test_restart_does_not_duplicate_or_lose_bars():
+    rec, st, _ = recorder()
+    bars = session_bars("NVDA", DAY)
+    rec.record("NVDA", bars, now=NOW)
+    again, _, _ = recorder(st=st)
+    assert again.record("NVDA", bars, now=NOW) == []
+    assert len(again.completed("NVDA", now=NOW)) == 26
+
+
+def test_bar_record_roundtrip_keeps_the_envelope():
+    rec, st, _ = recorder()
+    original = session_bars("NVDA", DAY)[0]
+    rec.record("NVDA", [original], now=NOW)
+    record = st.query(type="bar", subject="NVDA", limit=1)[0]
+    assert record.effective_at == original.end
+    assert record.recorded_at == NOW
+    assert record.producer == "bar_recorder"
+    assert record.id == bar_record_id("NVDA", original.end, 1)
+    restored = bar_from_payload(record.payload)
+    assert restored == original
+    assert record.payload["session_date"] == "2026-11-16"
+
+
+def test_payload_is_json_native():
+    payload = bar_to_payload(session_bars("NVDA", DAY)[0], autype=1)
+    assert all(isinstance(v, (str, int, float, bool)) for v in payload.values())
+    assert parse_utc(payload["end"]) == parse_utc(payload["start"]) + timedelta(minutes=15)
+
+
+def test_schema_addition_is_additive_only():
+    assert RECORD_TYPES[:len(LEGACY_TYPES)] == LEGACY_TYPES
+    assert set(RECORD_TYPES) - set(LEGACY_TYPES) == {
+        "bar", "leaderboard_snapshot", "correlation_snapshot"}
+    st = store()
+    for rtype in ("bar", "leaderboard_snapshot", "correlation_snapshot"):
+        rid = st.append(rtype, {"ticker": "NVDA"}, producer="test", subject="NVDA",
+                        effective_at=NOW, recorded_at=NOW)
+        rec = st.get(rid)
+        assert rec.type == rtype and rec.schema_version == 1
+        assert rec.supersedes is None and rec.links == []
+    with pytest.raises(SchemaError):
+        st.append("not_a_record_type", {}, producer="test")
+    st.close()
+
+
+def test_new_types_obey_the_same_supersede_rules():
+    st = store()
+    first = st.append("leaderboard_snapshot", {"bar_end": "a"}, producer="test",
+                      subject="high_vol", effective_at=NOW)
+    second = st.append("leaderboard_snapshot", {"bar_end": "b"}, producer="test",
+                       subject="high_vol", effective_at=NOW, supersedes=first)
+    assert st.latest("leaderboard_snapshot", "high_vol").id == second
+    assert st.is_superseded(first)
+    with pytest.raises(Exception):
+        st.append("leaderboard_snapshot", {}, producer="test", subject="high_vol",
+                  supersedes=first)
+    st.close()
+
+
+# -- sweep / backfill -------------------------------------------------------------
+
+def test_sweep_isolates_a_failing_ticker():
+    rec, st, fake = recorder()
+    fake.set_bars("NVDA", session_bars("NVDA", DAY))
+    fake.set_bars("AMD", session_bars("AMD", DAY))
+    out = rec.sweep(["NVDA", "AMD", "MU"], now=NOW)
+    assert len(out["NVDA"]) == 26 and len(out["AMD"]) == 26
+    assert out["MU"] == []  # no kline history ⇒ BrokerError, isolated
+
+
+def test_sweep_survives_a_kline_outage():
+    rec, _, fake = recorder()
+    fake.set_bars("NVDA", session_bars("NVDA", DAY))
+    fake.kline_fails = True
+    assert rec.sweep(["NVDA"], now=NOW) == {"NVDA": []}
+
+
+def test_backfill_records_history_and_counts():
+    rec, st, fake = recorder()
+    bars = session_bars("NVDA", DAY) + session_bars("NVDA", DAY - timedelta(days=3))
+    fake.set_bars("NVDA", bars)
+    counts = rec.backfill(["NVDA"], end=DAY.date(), now=NOW)
+    assert counts["NVDA"] == len(bars)
+    assert len(rec.completed("NVDA", now=NOW)) == len(bars)
+
+
+def test_history_window_filters_by_et_date():
+    _, _, fake = recorder()
+    older = session_bars("NVDA", DAY - timedelta(days=3))
+    today = session_bars("NVDA", DAY)
+    fake.set_bars("NVDA", older + today)
+    got = fake.get_history_bars("NVDA", end=DAY.date(), start=DAY.date())
+    assert [b.end for b in got] == [b.end for b in today]
+
+
+def test_dollar_volume_groups_by_session():
+    rec, _, _ = recorder()
+    bars = session_bars("NVDA", DAY, volume=1_000_000.0)
+    rec.record("NVDA", bars, now=NOW)
+    totals = rec.dollar_volume_by_session("NVDA", sessions=5, now=NOW)
+    assert list(totals) == ["2026-11-16"]
+    assert totals["2026-11-16"] == pytest.approx(sum(b.turnover for b in bars))
+
+
+# -- the live kline contract ------------------------------------------------------
+
+class StubMCP:
+    def __init__(self, results):
+        self.results = results
+        self.calls = []
+
+    def initialize(self):
+        pass
+
+    def close(self):
+        pass
+
+    def is_connected(self):
+        return True
+
+    def call(self, name, arguments=None):
+        self.calls.append((name, arguments or {}))
+        return self.results[name]
+
+
+# Captured live 2026-11-17 from quote_cur_kline(US.NVDA, ktype=7, autype=1).
+LIVE_ROWS = [
+    {"code": "US.NVDA", "date": 20261116, "time_key": 1794840300000,
+     "open_price": 159.015, "high_price": 163.2, "low_price": 158.11,
+     "close_price": 162.445, "volume": 40175234, "turnover": 6427059926.663},
+    {"code": "US.NVDA", "date": 20261116, "time_key": 1794861000000,
+     "open_price": 155.625, "high_price": 155.75, "low_price": 155.18,
+     "close_price": 155.5198, "volume": 7766950, "turnover": 1207464138.158},
+    {"code": "US.NVDA", "date": 20261116, "time_key": 1794862800000,
+     "open_price": 155.435, "high_price": 156.2, "low_price": 155.35,
+     "close_price": 156.14, "volume": 37513491, "turnover": 5850112295.275},
+]
+
+
+def test_time_key_is_the_bar_end_not_the_start():
+    mcp = StubMCP({"quote_cur_kline": {"ret_code": 0, "data": {"kline_list": LIVE_ROWS}}})
+    bars = MoomooMCPClient(mcp).get_cur_bars("NVDA", 3)
+    first, middle, last = bars
+    # A regular session's first 15-min bar covers 09:30–09:45 and is stamped 09:45.
+    assert first.start.astimezone(ET).strftime("%H:%M") == "09:30"
+    assert first.end.astimezone(ET).strftime("%H:%M") == "09:45"
+    assert middle.end.astimezone(ET).strftime("%H:%M") == "15:30"
+    assert last.end.astimezone(ET).strftime("%H:%M") == "16:00"
+    assert last.close == 156.14 and last.volume == 37513491
+    assert last.turnover == pytest.approx(5850112295.275)
+    assert all(b.period_minutes == 15 for b in bars)
+
+
+def test_kline_args_pin_15m_regular_session_forward_adjusted():
+    mcp = StubMCP({"quote_cur_kline": {"ret_code": 0, "data": {"kline_list": []}}})
+    MoomooMCPClient(mcp).get_cur_bars("NVDA", 30)
+    name, args = mcp.calls[-1]
+    assert name == "quote_cur_kline"
+    assert args == {"symbol": "US.NVDA", "num": 30, "ktype": 7, "autype": 1,
+                    "extended_time": 0}
+
+
+def test_kline_num_is_clamped_to_the_api_range():
+    mcp = StubMCP({"quote_cur_kline": {"ret_code": 0, "data": {"kline_list": []}},
+                   "quote_history_kline": {"ret_code": 0, "data": {"kline_list": []}}})
+    client = MoomooMCPClient(mcp)
+    client.get_cur_bars("NVDA", 9999)
+    assert mcp.calls[-1][1]["num"] == 370
+    client.get_history_bars("NVDA", end=date(2026, 11, 16), num=0)
+    name, args = mcp.calls[-1]
+    assert name == "quote_history_kline" and args["num"] == 1
+    assert args["end"] == "2026-11-16" and args["ktype"] == 7
+    assert "start" not in args
+
+
+def test_history_start_is_sent_when_given():
+    mcp = StubMCP({"quote_history_kline": {"ret_code": 0, "data": {"kline_list": []}}})
+    MoomooMCPClient(mcp).get_history_bars("NVDA", end=date(2026, 11, 16),
+                                          start=date(2026, 11, 10))
+    assert mcp.calls[-1][1]["start"] == "2026-11-10"
+
+
+def test_kline_row_without_timestamp_or_close_is_dropped():
+    rows = [{"code": "US.NVDA", "close_price": 100.0},
+            {"code": "US.NVDA", "time_key": 1794862800000, "close_price": 0},
+            LIVE_ROWS[2]]
+    mcp = StubMCP({"quote_cur_kline": {"ret_code": 0, "data": {"kline_list": rows}}})
+    bars = MoomooMCPClient(mcp).get_cur_bars("NVDA", 3)
+    assert len(bars) == 1 and bars[0].close == 156.14
+
+
+def test_duplicate_kline_rows_collapse_to_one_bar():
+    mcp = StubMCP({"quote_cur_kline": {"ret_code": 0,
+                                       "data": {"kline_list": [LIVE_ROWS[2], LIVE_ROWS[2]]}}})
+    assert len(MoomooMCPClient(mcp).get_cur_bars("NVDA", 2)) == 1
+
+
+def test_kline_ret_code_failure_raises():
+    mcp = StubMCP({"quote_cur_kline": {"ret_code": -1, "ret_msg": "no permission"}})
+    with pytest.raises(BrokerError, match="no permission"):
+        MoomooMCPClient(mcp).get_cur_bars("NVDA", 3)
+
+
+# Captured live 2026-11-17 from quote_order_book(US.NVDA): data is a LIST, and
+# US LV3 returns one book per exchange.
+LIVE_BOOK = {"ret_code": 0, "data": [{
+    "code": "US.NVDA",
+    "books": [
+        {"exchange": "NASDAQ", "exchange_data_time_ms": 1794911232940,
+         "bid_list": [{"price": 155.33, "volume": 3}],
+         "ask_list": [{"price": 155.37, "volume": 2}]},
+        {"exchange": "ARCA", "exchange_data_time_ms": 1794911232811,
+         "bid_list": [{"price": 155.33, "volume": 13}],
+         "ask_list": [{"price": 155.40, "volume": 19}]},
+    ]}]}
+
+
+def test_order_book_takes_the_best_bid_and_ask_across_exchanges():
+    book = MoomooMCPClient(StubMCP({"quote_order_book": LIVE_BOOK})).get_order_book("NVDA")
+    assert book.bid == 155.33 and book.ask == 155.37
+    assert book.spread_bps == pytest.approx(0.04 / 155.35 * 10_000)
+    assert book.timestamp == datetime.fromtimestamp(1794911232940 / 1000, tz=UTC)
+
+
+def test_empty_book_reports_unknown_spread_not_zero():
+    mcp = StubMCP({"quote_order_book": {"ret_code": 0, "data": [
+        {"code": "US.NVDA", "books": [{"bid_list": [], "ask_list": []}]}]}})
+    book = MoomooMCPClient(mcp).get_order_book("NVDA")
+    assert book.bid is None and book.ask is None
+    assert book.spread_bps is None and book.mid is None
+
+
+def test_crossed_book_has_no_spread():
+    assert OrderBook("NVDA", 101.0, 100.0, NOW).spread_bps is None
+
+
+def test_fake_book_is_synthetic_but_usable():
+    _, fake = fake_session()
+    fake.set_price("NVDA", 100.0)
+    book = fake.get_order_book("NVDA")
+    assert book.spread_bps == pytest.approx(fake.spread_bps)
+    fake.set_order_book("NVDA", 99.0, 101.0)
+    assert fake.get_order_book("NVDA").spread_bps == pytest.approx(200.0)
+    fake.order_book_fails = True
+    with pytest.raises(BrokerError):
+        fake.get_order_book("NVDA")
+
+
+# -- session rate-limit budgeting ---------------------------------------------------
+
+def test_kline_calls_use_their_own_rate_budget():
+    from moomoo_bot.broker.rate_limit import RateLimiter, rate_limiter_from_config
+
+    class SpyLimiter:
+        def __init__(self):
+            self.kinds = []
+
+        def acquire(self, kind, timeout=60.0):
+            self.kinds.append(kind)
+
+    fake = fake_session()[1]
+    fake.set_bars("NVDA", session_bars("NVDA", DAY))
+    spy = SpyLimiter()
+    session, _ = fake_session(fake, rate_limiter=spy)
+    session.get_cur_bars("NVDA", 5)
+    session.get_history_bars("NVDA", end=DAY.date())
+    session.get_quote("NVDA")
+    session.get_order_book("NVDA")
+    assert spy.kinds == ["kline", "kline", "quote", "quote"]
+
+    limiter = RateLimiter({"kline": (1, 30.0)})
+    limiter.acquire("kline")
+    with pytest.raises(TimeoutError, match="kline"):
+        limiter.acquire("kline", timeout=0.01)
+    built = rate_limiter_from_config(config_with(
+        broker__rate_limits__kline_calls_per_30s=7))
+    assert built._limits["kline"] == (7, 30.0)
+
+
+def test_kline_read_fails_closed_while_disconnected():
+    from moomoo_bot.broker.fake import FakeBroker
+    from moomoo_bot.broker.types import NotConnectedError
+
+    class DeadBroker(FakeBroker):
+        def connect(self):
+            raise NotConnectedError("still down")
+
+    fake = DeadBroker()
+    fake.set_bars("NVDA", session_bars("NVDA", DAY))
+    fake._connected = True  # was up, then died
+    session = BrokerSession(fake, sleep=lambda _: None, backoff_seconds=[0])
+    fake.drop_connection()
+    with pytest.raises(NotConnectedError):
+        session.get_cur_bars("NVDA", 5)
+    assert not session.connected
+
+
+# -- baskets classification -----------------------------------------------------------
+
+def test_baskets_universe_is_the_deduplicated_union():
+    snap = BasketManager(BASKETS_PATH).current()
+    tickers = snap.tickers()
+    assert len(tickers) == len(set(tickers))
+    for name in ("broad_etf", "low_vol", "high_vol", "leveraged"):
+        assert name in snap.basket_names()
+        assert set(snap.baskets[name]) <= set(tickers)
+    assert "NVDA" in tickers and "SPY" in tickers and "TQQQ" in tickers
+    assert snap.baskets_for("NVDA") == ("high_vol",)
+    assert snap.sector("NVDA") == "semiconductors"
+    assert snap.theme("AMD") == "ai_hardware"
+    assert snap.sector("UNKNOWN") is None
+
+
+def test_multi_basket_membership_is_allowed_and_listed():
+    snap = BasketSnapshot({"baskets": {"a": {"tickers": ["NVDA"]},
+                                       "b": {"tickers": ["NVDA", "AMD"]}}})
+    assert snap.baskets_for("NVDA") == ("a", "b")
+    assert snap.tickers() == ("AMD", "NVDA")
+
+
+def test_etf_holdings_carry_coverage_and_as_of():
+    snap = BasketManager(BASKETS_PATH).current()
+    holdings = snap.holdings("SPY")
+    assert holdings["NVDA"] == pytest.approx(0.075)
+    assert snap.holdings_as_of("SPY") == "2026-11-17"
+    assert snap.holdings("NVDA") == {}
+    assert "SPY" in snap.etf_tickers()
+    # coverage IS the modeled weight: the residual must never be attributed
+    for etf in snap.etf_tickers():
+        assert sum(snap.holdings(etf).values()) <= 1.0
+        assert snap.holdings_coverage(etf) == pytest.approx(sum(snap.holdings(etf).values()))
+
+
+def test_baskets_path_resolves_from_config():
+    assert resolve_baskets_path(config_with()) == BASKETS_PATH
+    assert resolve_baskets_path(config_with(
+        leaderboard__baskets_file="config/other.yaml")).name == "other.yaml"
+
+
+def test_bad_baskets_edit_keeps_the_last_good_classification(tmp_path):
+    path = tmp_path / "baskets.yaml"
+    path.write_text("baskets:\n  a:\n    tickers: [NVDA]\n", encoding="utf-8")
+    manager = BasketManager(path)
+    assert manager.current().tickers() == ("NVDA",)
+    path.write_text("baskets:\n  a:\n    tickers: not_a_list\n", encoding="utf-8")
+    import os
+    os.utime(path, (path.stat().st_atime, path.stat().st_mtime + 10))
+    assert manager.current().tickers() == ("NVDA",)
+
+
+def test_invalid_etf_weight_is_rejected(tmp_path):
+    path = tmp_path / "baskets.yaml"
+    path.write_text(
+        "baskets:\n  a:\n    tickers: [SPY]\n"
+        "etf_holdings:\n  SPY:\n    weights:\n      NVDA: 1.5\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="weight must be in"):
+        BasketManager(path)
+
+
+def test_missing_baskets_file_fails_closed(tmp_path):
+    with pytest.raises(ConfigError):
+        BasketManager(tmp_path / "absent.yaml")
+
+
+# -- eligibility gates -----------------------------------------------------------------
+
+def instrument(ticker="NVDA", **kw):
+    fields = {"ticker": ticker, "instrument_type": "stock",
+              "market_cap": 10_000_000_000.0, "sec_status": "NORMAL",
+              "suspended": False, "lot_size": 1, "timestamp": NOW}
+    fields.update(kw)
+    return InstrumentInfo(**fields)
+
+
+def gate(**kw):
+    args = {"info": instrument(), "price": 150.0,
+            "rules": CompetitionRules(), "now": NOW,
+            "bar": bar("NVDA", NOW), "max_bar_age_seconds": 1200,
+            "addv_usd": 500_000_000.0, "min_addv_usd": 20_000_000.0,
+            "spread_bps": 3.0, "max_spread_bps": 25.0, "slippage_bps": 5.0,
+            "max_cost_bps": 60.0, "basket_ceiling": 0.15}
+    args.update(kw)
+    return evaluate_eligibility("NVDA", **args)
+
+
+def test_eligible_name_passes_every_gate():
+    result = gate()
+    assert result.eligible and result.reason == ""
+    assert result.cost_bps == pytest.approx(13.0)
+    assert result.bar_age_seconds == 0.0
+
+
+def test_disabled_basket_is_not_scored():
+    result = gate(basket_ceiling=0.0)
+    assert not result.eligible and "disabled" in result.reason
+
+
+def test_competition_wall_is_checked_first():
+    assert "market cap" in gate(info=instrument(market_cap=0.0)).reason
+    assert "not eligible" in gate(info=instrument(instrument_type="option")).reason
+    assert "below" in gate(price=0.5).reason
+    assert "stale" in gate(info=instrument(timestamp=NOW - timedelta(hours=2))).reason
+
+
+def test_missing_or_forming_bar_fails():
+    assert gate(bar=None).reason == "no completed bar"
+    assert gate(bar=bar("NVDA", NOW + timedelta(minutes=15))).reason == "no completed bar"
+
+
+def test_stale_bar_fails_the_freshness_gate():
+    result = gate(bar=bar("NVDA", NOW - timedelta(seconds=1201)))
+    assert not result.eligible and "stale" in result.reason
+
+
+def test_liquidity_gate():
+    assert "ADDV" in gate(addv_usd=1_000_000.0).reason
+    assert gate(addv_usd=None).reason == "average daily dollar volume unknown"
+
+
+def test_spread_gate_only_applies_when_the_book_is_known():
+    assert "spread" in gate(spread_bps=40.0).reason
+    unknown = gate(spread_bps=None)
+    assert unknown.eligible and unknown.spread_bps is None
+    assert unknown.cost_bps == pytest.approx(10.0)  # slippage reserve still applies
+
+
+def test_execution_cost_gate():
+    assert "execution cost" in gate(spread_bps=55.0, max_spread_bps=100.0).reason
+    assert execution_cost_bps(None, 5.0) == 10.0

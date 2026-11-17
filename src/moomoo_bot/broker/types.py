@@ -25,6 +25,56 @@ class Quote:
 
 
 @dataclass(frozen=True)
+class Bar:
+    """One intraday OHLCV bar (plan P1).
+
+    moomoo labels a kline by its END time (`time_key`), verified live against a
+    full session: the first 15-min bar of a regular day is stamped 09:45 ET and
+    the last 16:00 ET. `completed` is False while the bar is still forming; a
+    forming bar must never reach a feature, a score, or a decision.
+    """
+
+    ticker: str
+    start: datetime
+    end: datetime
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+    turnover: float = 0.0
+    completed: bool = False
+    period_minutes: int = 15
+
+
+@dataclass(frozen=True)
+class OrderBook:
+    """Top of book, used only for the spread/execution-cost eligibility gate.
+
+    bid/ask are None when the quote permission does not expose them; an unknown
+    spread is reported as unknown, never as zero.
+    """
+
+    ticker: str
+    bid: float | None
+    ask: float | None
+    timestamp: datetime
+
+    @property
+    def mid(self) -> float | None:
+        if self.bid is None or self.ask is None:
+            return None
+        return (self.bid + self.ask) / 2.0
+
+    @property
+    def spread_bps(self) -> float | None:
+        mid = self.mid
+        if mid is None or mid <= 0 or self.ask < self.bid:
+            return None
+        return (self.ask - self.bid) / mid * 10_000.0
+
+
+@dataclass(frozen=True)
 class OrderRequest:
     ticker: str
     side: str                     # buy | sell

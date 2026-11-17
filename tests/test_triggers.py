@@ -1,5 +1,7 @@
 """S9 tests: clustering/coalescing, lanes, settle cap, concurrency (§6)."""
 
+import logging
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
@@ -7,8 +9,10 @@ import pytest
 from moomoo_bot.calendar import MarketCalendar
 from moomoo_bot.clock import ET
 from moomoo_bot.config import ConfigSnapshot
+from moomoo_bot.store.schemas import SchemaError
 from moomoo_bot.store.store import EvidenceStore
-from moomoo_bot.triggers import TriggerEngine, priority_score
+from moomoo_bot.triggers import (TriggerEngine, is_safety_critical, news_age_seconds,
+                                 priority_score)
 
 
 class Clock:
@@ -81,13 +85,14 @@ def env():
 
 def test_priority_score_components_logged():
     config = make_config()
-    fields = {"relevant": True, "importance": 0.8, "category": "earnings",
+    fields = {"relevant": 1.0, "importance": 0.8, "category": "earnings",
               "uncertainty": 0.2}
     score, comp = priority_score(fields, "news", 1.0, config)
     assert score == pytest.approx(0.2 + 0.24 + 0.135 + 0.06 + 0.15 - 0.02)
     assert set(comp) == {"relevance", "importance", "category", "source",
                          "novelty", "uncertainty"}
-    # importance is the only LLM input; novelty is deterministic
+    # the model contributes relevance, importance, category and uncertainty;
+    # source reliability and novelty are deterministic controls
     s2, _ = priority_score({**fields, "importance": 0.0}, "news", 0.0, config)
     assert s2 < score
 
@@ -374,4 +379,216 @@ def test_cancel_queued_reports_buffered_drops(env):
     engine.on_feed_item(rec)
     engine.on_interpretation(add_interp(store, clock, rec, importance=0.4))
     assert engine.cancel_queued() == {"cycles": [], "buffered": 1}
+
+
+# -- continuous relevance (§6.1) ------------------------------------------------
+
+
+def test_priority_score_relevance_is_continuous():
+    config = make_config()
+    fields = {"relevant": 1.0, "importance": 0.8, "category": "earnings", "uncertainty": 0.2}
+    full, comp_full = priority_score(fields, "news", 1.0, config)
+    half, comp_half = priority_score({**fields, "relevant": 0.5}, "news", 1.0, config)
+    zero, comp_zero = priority_score({**fields, "relevant": 0.0}, "news", 1.0, config)
+    assert comp_full["relevance"] == pytest.approx(0.20)
+    assert comp_half["relevance"] == pytest.approx(0.10)
+    assert comp_zero["relevance"] == 0.0
+    assert full - half == pytest.approx(0.10)
+    assert half - zero == pytest.approx(0.10)
+
+
+def test_priority_score_reads_legacy_boolean_relevance():
+    config = make_config()
+    legacy = {"relevant": True, "importance": 0.8, "category": "earnings", "uncertainty": 0.2}
+    assert priority_score(legacy, "news", 1.0, config) == priority_score(
+        {**legacy, "relevant": 1.0}, "news", 1.0, config)
+    false_score = priority_score({**legacy, "relevant": False}, "news", 1.0, config)
+    assert false_score[1]["relevance"] == 0.0
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), 1.5, -0.2])
+def test_priority_score_rejects_invalid_relevance(bad):
+    with pytest.raises(SchemaError):
+        priority_score({"relevant": bad}, "news", 1.0, make_config())
+
+
+def test_model_inputs_and_deterministic_controls_both_move_score():
+    """Field semantics: the model contributes relevance, importance, category
+    and uncertainty; source reliability and novelty are deterministic controls."""
+    config = make_config()
+    fields = {"relevant": 1.0, "importance": 0.8, "category": "earnings", "uncertainty": 0.2}
+    base, _ = priority_score(fields, "news", 1.0, config)
+    for key, value in (("relevant", 0.0), ("importance", 0.0),
+                       ("category", "commentary"), ("uncertainty", 1.0)):
+        assert priority_score({**fields, key: value}, "news", 1.0, config)[0] < base
+    assert priority_score(fields, "reddit", 1.0, config)[0] < base
+    assert priority_score(fields, "news", 0.0, config)[0] < base
+
+
+def test_stored_legacy_boolean_interpretation_still_routes_fast(env):
+    store, clock, engine = env
+    rec = add_story(store, clock, "legacy")
+    engine.on_feed_item(rec)
+    engine.on_interpretation(add_interp(store, clock, rec, relevant=True))
+    cycle = engine.dequeue()
+    assert cycle is not None and cycle.lane == "fast"
+
+
+# -- safety-critical events are never demoted (§12) ------------------------------
+
+
+@pytest.mark.parametrize("kind", ["gap", "risk", "risk_advisory", "kill", "flatten",
+                                  "reconciliation_anomaly"])
+def test_safety_critical_kinds_bypass_demotion(env, kind):
+    store, clock, engine = env
+    engine.demote_fast_lane = True
+    assert is_safety_critical({"kind": kind}) is True
+    engine.request_cycle("NVDA", {"kind": kind}, lane="fast")
+    cycle = engine.dequeue()
+    assert cycle is not None and cycle.lane == "fast"
+
+
+@pytest.mark.parametrize("event_type", ["halt", "corporate_action"])
+def test_safety_critical_hard_events_bypass_demotion(env, event_type):
+    store, clock, engine = env
+    engine.demote_fast_lane = True
+    rec = add_story(store, clock, f"hard-{event_type}", event_type=event_type)
+    engine.on_feed_item(rec)
+    cycle = engine.dequeue()
+    assert cycle is not None and cycle.lane == "fast"
+    assert cycle.triggers[0]["safety_critical"] is True
+
+
+@pytest.mark.parametrize("event_type", ["filing", "earnings", "guidance"])
+def test_discretionary_hard_events_are_still_demoted(env, event_type):
+    store, clock, engine = env
+    engine.demote_fast_lane = True
+    rec = add_story(store, clock, f"hard-{event_type}", event_type=event_type)
+    engine.on_feed_item(rec)
+    cycle = engine.dequeue()
+    assert cycle is not None and cycle.lane == "slow"
+    assert cycle.triggers[0]["safety_critical"] is False
+
+
+def test_explicit_marker_honoured_and_free_text_never_confers_safety(env):
+    store, clock, engine = env
+    engine.demote_fast_lane = True
+    engine.request_cycle("NVDA", {"kind": "scheduled_review", "safety_critical": True},
+                         lane="fast")
+    assert engine.dequeue().lane == "fast"
+    noisy = {"kind": "scheduled_review", "reason": "halt kill flatten corporate_action emergency"}
+    assert is_safety_critical(noisy) is False
+    engine.request_cycle("AMD", noisy, lane="fast")
+    assert engine.dequeue().lane == "slow"
+
+
+# -- late-arriving news (§6.2) ---------------------------------------------------
+
+
+def test_fresh_ordinary_news_still_uses_fast_lane(env):
+    store, clock, engine = env
+    rec = add_story(store, clock, "fresh")
+    engine.on_feed_item(rec)
+    engine.on_interpretation(add_interp(store, clock, rec))
+    cycle = engine.dequeue()
+    assert cycle is not None and cycle.lane == "fast"
+
+
+def test_late_ordinary_news_is_downgraded_and_logged(env, caplog):
+    store, clock, engine = env
+    rec = add_story(store, clock, "stale")
+    engine.on_feed_item(rec)
+    interp = add_interp(store, clock, rec)
+    clock.advance(7200)  # 2h old against a 1h maximum freshness age
+    with caplog.at_level(logging.INFO, logger="moomoo_bot.triggers"):
+        engine.on_interpretation(interp)
+    assert engine.dequeue() is None  # novelty 1.0 must not buy the fast lane
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("late news downgrade" in m and "age=7200s" in m and "exceeds_max_age" in m
+               for m in messages)
+    clock.advance(900)
+    engine.poll()
+    cycle = engine.dequeue()
+    assert cycle is not None and cycle.lane == "slow"
+
+
+def test_late_safety_critical_interpretation_stays_fast(env):
+    store, clock, engine = env
+    rec = add_story(store, clock, "halt-late", event_type="halt")
+    interp = add_interp(store, clock, rec)
+    clock.advance(7200)
+    engine.on_interpretation(interp)  # interpretation path only, no metadata trigger
+    cycle = engine.dequeue()
+    assert cycle is not None and cycle.lane == "fast"
+    assert cycle.triggers[0]["safety_critical"] is True
+
+
+def test_late_halt_hard_event_stays_fast(env):
+    store, clock, engine = env
+    rec = add_story(store, clock, "halt-late", event_type="halt")
+    clock.advance(7200)
+    engine.on_feed_item(rec)
+    cycle = engine.dequeue()
+    assert cycle is not None and cycle.lane == "fast"
+
+
+def test_news_max_age_is_configurable():
+    store = EvidenceStore()
+    clock = Clock(datetime(2026, 11, 16, 10, 0, tzinfo=ET))
+    values = make_config().values
+    values["triggers"]["news_max_age_seconds"] = 60
+    engine = TriggerEngine(store, ConfigSnapshot(values), MarketCalendar(), now=clock)
+    try:
+        rec = add_story(store, clock, "a")
+        engine.on_feed_item(rec)
+        interp = add_interp(store, clock, rec)
+        clock.advance(120)  # over the configured 60s, under the 3600s default
+        engine.on_interpretation(interp)
+        assert engine.dequeue() is None
+    finally:
+        store.close()
+
+
+def test_age_uses_event_time_then_falls_back_to_receipt(env):
+    store, clock, engine = env
+    rec = add_story(store, clock, "a")
+    age, problem = news_age_seconds(rec, clock())
+    assert problem is None and age == 0
+    # recorded_at defaults to wall-clock receipt; pin it to the simulated clock
+    receipt_only = replace(rec, effective_at=None, recorded_at=clock())
+    assert news_age_seconds(receipt_only, clock()) == (0, None)
+    clock.advance(300)
+    assert news_age_seconds(receipt_only, clock()) == (300, None)
+
+
+def test_future_timestamp_fails_closed(env):
+    store, clock, engine = env
+    rec = add_story(store, clock, "a")
+    future = replace(rec, effective_at=clock() + timedelta(seconds=60))
+    age, problem = news_age_seconds(future, clock())
+    assert age is None and problem == "future_effective_at"
+
+
+@pytest.mark.parametrize("bad", [None, "not-a-timestamp", datetime(2026, 11, 16, 10, 0)])
+def test_unusable_timestamps_fail_closed(env, bad):
+    store, clock, engine = env
+    rec = add_story(store, clock, "a")
+    broken = replace(rec, effective_at=bad, recorded_at=bad)
+    age, problem = news_age_seconds(broken, clock())
+    assert age is None and problem == "missing_or_invalid_timestamp"
+
+
+def test_future_dated_feed_item_does_not_get_fast_lane(env):
+    store, clock, engine = env
+    rid = store.append("feed_item", {
+        "source": "news", "tickers": ["NVDA"],
+        "title": "NVDA beats earnings expectations across the board",
+        "text": "NVDA earnings revenue beat estimates strongly this quarter.",
+        "normalized": "NVDA earnings revenue beat estimates strongly this quarter.",
+        "event_type": "news", "is_official": False, "url": ""},
+        producer="test", effective_at=clock() + timedelta(days=1), subject="future")
+    rec = store.get(rid)
+    engine.on_feed_item(rec)
+    engine.on_interpretation(add_interp(store, clock, rec))
+    assert engine.dequeue() is None  # future-dated: fail closed to slow
 
