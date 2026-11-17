@@ -2,10 +2,12 @@
 #
 # Run all offline:      uv run python replay/replay.py run
 # Run some / repeated:  uv run python replay/replay.py run --scenario stale_quotes,lost_response,lost_response
+# Bar replays (P5):     uv run python replay/replay.py bars
 # Your own file:        uv run python replay/replay.py run --scenarios my_scenarios.yaml
 #
 # Scenario keys
-#   id, description     identity; `mode: paper` marks a live-book scenario
+#   id, description     identity; `mode: paper` marks a live-book scenario,
+#                       `mode: bars` a full-runtime bar replay (offline, no broker)
 #   clock               offline start time (ISO-8601 with offset); paper mode refuses it
 #   broker.cash/prices  offline synthetic book; paper mode refuses them
 #   broker.positions    offline seed holdings, bought at the opening prices
@@ -28,6 +30,28 @@
 #                       so the next `restart` step is the one that reconciles
 #     run_cycles        false to only ingest (default true)
 #   expect              assertions; see check_expectations() in replay.py
+#
+# Bars-mode keys (mode: bars) — drives runtime.Runtime via moomoo_bot.replay:
+#   bars.tickers        {TICKER: {start, step, wiggle, volume, seed}} independent
+#                       paths, or {TICKER: {start, amp}} one shared return path
+#                       scaled per name (rho = 1: a correlation spike)
+#   bars.days           ISO dates (default 2026-11-16); thin_days: N makes the
+#                       first N sessions tiny-volume so the ADDV gate fails closed
+#   news[]              {at, tickers, sentiment, importance, uncertainty, source}
+#                       recorded interpretations — deterministic, no LLM call
+#   agent               {target: 0.5} scripted proposal weight (default 50%: any
+#                       fill proves sizing anchored it down); hold: true scripts
+#                       patience; fail: [roles/tasks] disables agents entirely
+#   instruments         {TICKER: {market_cap, instrument_type, ...}} metadata
+#   seed.positions      holdings bought at the first bar before the run
+#   seed.risk_observations  [{ticker, severity, risk_type, origin}] stamped at
+#                       the first boundary (severity >= 0.9 = hard event)
+#   expect              report keys (fills, orders, min_cash_pct, ...), numeric
+#                       bounds ("min_cash_pct>=": 0.15), decision_kinds minimums,
+#                       reasons_contain, and audits: {name: true} — invariants
+#                       read from the evidence store (all_fills_ranked,
+#                       entry_weights_capped, agent_targets_anchored,
+#                       max_entries_per_bar, rank_persistence, cash_floor_held)
 #
 # Scripted agents demonstrate mechanics, not model judgment.
 
@@ -134,7 +158,10 @@ scenarios:
                       thesis_impact: contradicts, importance: 0.8, uncertainty: 0.2,
                       abstain: false, reasoning_summary: "beat offset by lower guidance"}
           critique: {summary: "guidance cut outweighs the beat; do not add",
-                     missing_evidence_queries: [{keyword: guidance}]}
+                     failure_modes: [], contradictory_evidence: [],
+                     missing_assumptions: [], evidence_gaps: [],
+                     missing_evidence_queries: [{keyword: guidance}],
+                     severity: 0.4, recommend_revision: false, evidence_ids: []}
           propose: {action: hold, target_weight: 0.20, confidence: 0.5,
                     thesis: "beat and guidance cut offset", invalidation: "orders recover"}
         advance: 5
@@ -270,16 +297,18 @@ scenarios:
     # (replay/data/paper-paper_smoke.sqlite3), so FeedRunner dedupes it and no
     # cycle fires. For another live order, change the title or move the store
     # aside; the book's own positions are never touched either way.
+    # The target must exceed the CURRENT holding's weight or sizing correctly
+    # no-ops ("already at target weight"). 0.004 of ~$1M equity ≈ $4k ≈ 26 NVDA.
     steps:
       - articles:
-          - {source: earnings_release, tickers: [NVDA], title: "Nvidia Q3 results beat revenue estimates",
+          - {source: earnings_release, tickers: [NVDA], title: "Nvidia Q3 results beat revenue estimates (smoke 2)",
              text: "Nvidia quarterly results beat revenue estimates on continued datacenter demand, according to the company's release.",
              published: "2026-11-16T09:31:00-05:00", event_type: earnings}
         agent:
           interpret: {relevant: true, sentiment: bullish, category: earnings,
                       thesis_impact: supports, importance: 0.7, uncertainty: 0.3,
                       abstain: false, reasoning_summary: "smoke run"}
-          propose: {action: buy, target_weight: 0.002, confidence: 0.5,
+          propose: {action: buy, target_weight: 0.004, confidence: 0.5,
                     thesis: "bounded paper smoke order", invalidation: "smoke run ends"}
         advance: 3
     expect:
@@ -292,3 +321,215 @@ scenarios:
       decisions: 1
       decision_states: [filled]
       blocked_tickers: []
+
+  # ---------------------------------------------------------------------------
+  # Bars mode: the full Phase 5 runtime (bars -> eligibility -> scoring ->
+  # ranking -> entry pipeline -> sizing -> validation -> execution -> risk).
+  # Run with: uv run python replay/replay.py bars
+  # ---------------------------------------------------------------------------
+
+  - id: leaderboard_flow
+    description: news -> score -> rank -> 2-bar confirmation -> sized entry; agent asks 50%, sizing anchors it
+    mode: bars
+    bars:
+      tickers:
+        NVDA: {start: 100.0, step: 0.60, seed: 1}
+        AMD: {start: 120.0, step: 0.10, seed: 2}
+        TSLA: {start: 240.0, step: -0.30, seed: 3}
+    news:
+      - {at: "2026-11-16T09:45:00-05:00", tickers: [NVDA, AMD, TSLA],
+         sentiment: bullish, importance: 0.8, uncertainty: 0.1}
+    agent: {target: 0.5}
+    expect:
+      "fills>=": 1
+      "min_cash_pct>=": 0.15
+      decision_kinds: {leaderboard_entry: 1}
+      audits:
+        all_fills_ranked: true
+        entry_weights_capped: true
+        agent_targets_anchored: true
+        max_entries_per_bar: true
+        rank_persistence: true
+        cash_floor_held: true
+
+  - id: bars_cash_patience
+    description: ranked names exist but the scripted decision says HOLD — cash stays untouched
+    mode: bars
+    bars:
+      tickers:
+        NVDA: {start: 100.0, step: 0.60, seed: 1}
+        AMD: {start: 120.0, step: 0.10, seed: 2}
+    news:
+      - {at: "2026-11-16T09:45:00-05:00", tickers: [NVDA, AMD],
+         sentiment: bullish, importance: 0.8, uncertainty: 0.1}
+    agent: {hold: true}
+    expect:
+      fills: 0
+      orders: 0
+      "min_cash_pct>=": 0.999
+      audits: {cash_floor_held: true}
+
+  - id: cash_floor_binds
+    description: a 90% hard cash floor leaves only 10% headroom — entries stay tiny
+    mode: bars
+    config:
+      leaderboard.cash.hard_floor_pct: 0.90
+    bars:
+      tickers:
+        NVDA: {start: 100.0, step: 0.60, seed: 1}
+        AMD: {start: 120.0, step: 0.10, seed: 2}
+        TSLA: {start: 240.0, step: -0.30, seed: 3}
+    news:
+      - {at: "2026-11-16T09:45:00-05:00", tickers: [NVDA, AMD, TSLA],
+         sentiment: bullish, importance: 0.8, uncertainty: 0.1}
+    expect:
+      "fills>=": 1
+      # the floor binds at SIZING time; fills cross the spread + slippage, so
+      # marked-to-market cash may sit a few bps under it (cost, not a breach)
+      "min_cash_pct>=": 0.895
+      "max_single_pct<=": 0.085
+      audits: {entry_weights_capped: true}
+
+  - id: correlation_cluster_cap
+    description: five semis on one shared path (rho=1) — the cluster fills to 10%, the rest stays cash
+    mode: bars
+    config:
+      leaderboard.ceilings.high_vol: 0.5   # isolate the CLUSTER cap from the basket ceiling
+    bars:
+      days: ["2026-11-16", "2026-11-17", "2026-11-18"]
+      thin_days: 2                          # illiquid first: ADDV gate fails closed until day 3
+      returns_seed: 11
+      tickers:
+        NVDA: {start: 100.0, amp: 2.0}
+        AMD: {start: 120.0, amp: 1.5}
+        AVGO: {start: 150.0, amp: 1.0}
+        SMCI: {start: 40.0, amp: 0.75}
+        MU: {start: 90.0, amp: 0.5}
+    news:
+      - {at: "2026-11-16T09:45:00-05:00", tickers: [NVDA, AMD, AVGO, SMCI, MU]}
+      - {at: "2026-11-17T09:45:00-05:00", tickers: [NVDA, AMD, AVGO, SMCI, MU]}
+      - {at: "2026-11-18T09:45:00-05:00", tickers: [NVDA, AMD, AVGO, SMCI, MU]}
+    expect:
+      "fills>=": 2
+      "avg_cash_pct>=": 0.5                 # blocked capacity stays cash, never handed to rank 6
+      "min_cash_pct>=": 0.15
+      audits: {entry_weights_capped: true, cash_floor_held: true}
+
+  - id: competition_order_cap
+    description: the competition wall at 1 executed order/day — the second entry is refused
+    mode: bars
+    config:
+      competition.max_executed_orders_per_day: 1
+    bars:
+      tickers:
+        NVDA: {start: 100.0, step: 0.60, seed: 1}
+        AMD: {start: 120.0, step: 0.10, seed: 2}
+        TSLA: {start: 240.0, step: -0.30, seed: 3}
+    news:
+      - {at: "2026-11-16T09:45:00-05:00", tickers: [NVDA, AMD, TSLA]}
+    expect:
+      fills: 1
+      reasons_contain: ["executed orders/day reached"]
+      audits: {all_fills_ranked: true}
+
+  - id: competition_eligibility
+    description: a $100m market cap is below the $500m floor — never scored into a buy
+    mode: bars
+    bars:
+      tickers:
+        NVDA: {start: 100.0, step: 0.60, seed: 1}
+        AMD: {start: 120.0, step: 0.10, seed: 2}
+        SMCI: {start: 40.0, step: 0.40, seed: 4}
+    instruments:
+      SMCI: {market_cap: 100000000}
+    news:
+      - {at: "2026-11-16T09:45:00-05:00", tickers: [NVDA, AMD, SMCI]}
+    expect:
+      "fills>=": 1
+      no_fills_for: [SMCI]
+      audits: {all_fills_ranked: true}
+
+  - id: penny_stock_floor
+    description: a sub-$1 price fails the competition floor even with strong momentum
+    mode: bars
+    bars:
+      tickers:
+        NVDA: {start: 100.0, step: 0.60, seed: 1}
+        AMD: {start: 120.0, step: 0.10, seed: 2}
+        SMCI: {start: 0.80, step: 0.01, seed: 4}
+    news:
+      - {at: "2026-11-16T09:45:00-05:00", tickers: [NVDA, AMD, SMCI]}
+    expect:
+      "fills>=": 1
+      no_fills_for: [SMCI]
+      audits: {all_fills_ranked: true}
+
+  - id: news_velocity_block
+    description: trusted bearish catalysts block new longs on NVDA; the block is a risk record, not a vibe
+    mode: bars
+    bars:
+      tickers:
+        NVDA: {start: 100.0, step: 0.60, seed: 1}
+        AMD: {start: 120.0, step: 0.10, seed: 2}
+    news:
+      - {at: "2026-11-16T09:45:00-05:00", tickers: [NVDA], sentiment: bearish,
+         importance: 0.9, uncertainty: 0.05, source: major_wire,
+         title: "Nvidia loses flagship datacenter contract"}
+      - {at: "2026-11-16T10:00:00-05:00", tickers: [NVDA], sentiment: bearish,
+         importance: 0.9, uncertainty: 0.05, source: earnings_release,
+         title: "Nvidia guidance withdrawn on order cancellations"}
+      - {at: "2026-11-16T10:15:00-05:00", tickers: [NVDA], sentiment: bearish,
+         importance: 0.9, uncertainty: 0.05, source: major_wire,
+         title: "Nvidia export license revoked by regulators"}
+      - {at: "2026-11-16T09:45:00-05:00", tickers: [AMD], sentiment: bullish}
+    expect:
+      "fills>=": 1
+      no_fills_for: [NVDA]          # blocked capacity stays cash; AMD may still fill
+      audits: {all_fills_ranked: true, news_block_recorded: true}
+
+  - id: risk_hard_exit_agents_down
+    description: confirmed hard events close the position with EVERY agent disabled — exits never wait on LLMs
+    mode: bars
+    bars:
+      tickers:
+        NVDA: {start: 100.0, step: 0.05, seed: 1}
+    seed:
+      positions: [{ticker: NVDA, quantity: 100}]
+      # one source is capped at 0.6 (risk_single_cap), below the 0.80 close tier;
+      # two independent hard provenances saturate to R=0.84 — corroboration, not repetition
+      risk_observations:
+        - {ticker: NVDA, severity: 0.95, risk_type: news_severity, origin: harness_hard_event_a}
+        - {ticker: NVDA, severity: 0.95, risk_type: news_severity, origin: harness_hard_event_b}
+    agent:
+      fail: [interpret, propose, analyze, critique, revise, repair, assess_threshold,
+             news_macro_analyst, fundamental_analyst, research_decision, critic, portfolio_manager]
+    expect:
+      fills: 1
+      orders: 1
+      reasons_contain: ["risk auto-close"]
+      audits: {no_buy_fills: true}   # the only fill is the deterministic exit
+
+  - id: aged_news_slow_lane
+    description: a 3-hour-old article scores high but never gets fast-lane treatment (news_max_age_seconds)
+    clock: "2026-11-16T13:00:00-05:00"
+    broker:
+      cash: 100000.0
+      prices: {NVDA: 100.0, AMD: 120.0, GOOGL: 170.0, MU: 90.0, TSLA: 240.0}
+    steps:
+      - articles:
+          - {source: news, tickers: [NVDA], title: "Nvidia wins sovereign AI contract",
+             text: "Nvidia won a large sovereign AI datacenter contract, according to a report published earlier today.",
+             published: "2026-11-16T10:00:00-05:00", event_type: news}
+        agent:
+          interpret: {relevant: true, sentiment: bullish, category: product,
+                      thesis_impact: supports, importance: 0.95, uncertainty: 0.05,
+                      abstain: false, reasoning_summary: "specific contract win"}
+          propose: {action: hold, target_weight: 0.0, confidence: 0.5,
+                    thesis: "aged news, no fresh entry", invalidation: "contract denied"}
+        advance: 900   # slow lane settles; the fast lane must NOT have fired
+    expect:
+      cycles: 1
+      lanes: [slow]
+      orders: 0
+      broker_submits: 0
+      cash: 100000.0

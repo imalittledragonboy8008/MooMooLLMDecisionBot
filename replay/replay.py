@@ -4,20 +4,26 @@ Deletable by construction: nothing in src/moomoo_bot imports this file, it owns
 no production state, and it writes only under replay/data + replay/reports.
 Remove with:  rm -rf replay tests/test_replay_harness.py
 
-Three modes, all reusing the production components unmodified (feeds -> Laya ->
+Four modes, all reusing the production components unmodified (feeds -> Laya ->
 interpretation -> triggers -> orchestrator -> validation -> execution ->
 reconciliation):
 
   offline   default. FakeBroker, injected clock, isolated evidence DB, scenario
             prices/portfolio, scripted agents, deterministic failure injection.
             No network of any kind.
+  bars      offline bar replay through the FULL Phase 5 runtime (runtime.Runtime
+            via moomoo_bot.replay.BarReplay): bars -> eligibility -> scoring ->
+            ranking -> entry pipeline -> sizing -> validation -> fills, plus the
+            competition wall, cash floor, correlation caps and risk exits.
+            Scenario-defined synthetic bars; in-memory store; never a broker.
   preflight read-only MCP check of the pinned paper account. Never orders.
   paper     real MCP paper book, real clock/quotes/cash/positions/fills. Needs
             an explicit --max-orders bound. Account 5828025 only.
 
 Limitations: scripted agents demonstrate mechanics, not model judgment; running
 historical articles against today's paper market is a runtime test, not a
-historical performance backtest; independent basket ownership is out of scope.
+historical performance backtest; bar replays are one synthetic path, an upper
+bound on edge, not an estimate.
 """
 
 from __future__ import annotations
@@ -39,9 +45,9 @@ from moomoo_bot.broker.mcp import MCPClient
 from moomoo_bot.broker.moomoo_mcp import MoomooMCPClient
 from moomoo_bot.broker.rate_limit import RateLimiter
 from moomoo_bot.broker.session import BrokerSession
-from moomoo_bot.broker.types import BrokerError, NotConnectedError, OrderRequest
+from moomoo_bot.broker.types import Bar, BrokerError, NotConnectedError, OrderRequest
 from moomoo_bot.calendar import MarketCalendar
-from moomoo_bot.clock import now_utc, parse_utc, to_et, to_utc_iso
+from moomoo_bot.clock import ET, now_utc, parse_utc, to_et, to_utc_iso
 from moomoo_bot.config import DEFAULT_CONFIG_PATH, ConfigManager, ConfigSnapshot, Secrets
 from moomoo_bot.execution import TERMINAL_ORDER_STATES, ExecutionEngine
 from moomoo_bot.feeds import FeedItem, FeedRunner
@@ -54,7 +60,9 @@ from moomoo_bot.interpret import (
 from moomoo_bot.laya import Laya
 from moomoo_bot.orchestrator import Orchestrator
 from moomoo_bot.portfolio import PortfolioState
+from moomoo_bot.replay import BarReplay
 from moomoo_bot.store.decision_log import current_state
+from moomoo_bot.store.schemas import RiskObservation, provenance_key
 from moomoo_bot.store.store import EvidenceStore
 from moomoo_bot.triggers import TriggerEngine
 from moomoo_bot.validation import ProposalValidator
@@ -167,10 +175,24 @@ class ScriptedTransport:
         elif task == "propose":
             out = {**_default_proposal(str(context.get("ticker", ""))), **(out or {})}
         elif task == "analyze":
-            out = out if out is not None else {"view": "scripted analyst view"}
+            if out is None:
+                # contract-valid defaults (qoder-agents/contracts/*.schema.json)
+                ticker = str(context.get("ticker", ""))
+                if role == "fundamental_analyst":
+                    out = {"ticker": ticker, "summary": "scripted",
+                           "financial_health": {"assessment": "ok", "evidence_ids": []},
+                           "positive_factors": [], "negative_factors": [],
+                           "confidence": 0.5}
+                else:
+                    out = {"ticker": ticker, "summary": "scripted",
+                           "material_events": [], "macro_backdrop": "",
+                           "confidence": 0.5}
         elif task == "critique":
-            out = out if out is not None else {"summary": "scripted critic",
-                                               "missing_evidence_queries": []}
+            out = out if out is not None else {
+                "summary": "scripted critic", "failure_modes": [],
+                "contradictory_evidence": [], "missing_assumptions": [],
+                "evidence_gaps": [], "missing_evidence_queries": [],
+                "severity": 0.0, "recommend_revision": False, "evidence_ids": []}
         elif task in ("revise", "repair"):
             out = out if out is not None else (context.get("proposal")
                                                or context.get("invalid_output"))
@@ -349,6 +371,261 @@ def verify_paper_account(guard: PaperGuard) -> dict[str, Any]:
     return {"account_id": str(row.get("account_id")),
             "account_title": row.get("account_title"),
             "account_type": acc_type, "market_id": market}
+
+
+# -- bars mode: the full Phase 5 runtime over scenario bars ----------------------
+#
+# Reuses moomoo_bot.replay.BarReplay, which drives runtime.Runtime.tick() — the
+# SAME integration the live loop runs (bars -> eligibility -> scoring -> ranking
+# -> entry pipeline -> sizing -> validation -> execution -> risk exits). Nothing
+# here re-implements scoring or risk; scenarios only supply data and assertions.
+
+
+def _scenario_bar(ticker: str, end: datetime, *, open_: float, close: float,
+                  volume: float) -> Bar:
+    return Bar(ticker=ticker, start=end - timedelta(minutes=15), end=end,
+               open=open_, high=round(max(open_, close) * 1.001, 4),
+               low=round(min(open_, close) * 0.999, 4), close=close,
+               volume=volume, turnover=volume * close, completed=True,
+               period_minutes=15)
+
+
+def scenario_bars(spec: dict[str, Any]) -> dict[str, list[Bar]]:
+    """Deterministic 15-min session bars from plain scenario data.
+
+    spec.days: ISO dates (default one normal session). Per ticker either
+      independent: {start, step, wiggle, volume, seed}   — own random path
+      shared:      {start, amp}                          — one common return
+                   path scaled per name (rho = 1, momentum differs)
+    spec.returns_seed / spec.returns_count shape the shared path;
+    spec.thin_days: first N days trade tiny volume (ADDV gate fails closed).
+    """
+    import random
+
+    cal = MarketCalendar()
+    days = [parse_utc(d) if "T" in str(d) else
+            datetime.fromisoformat(str(d)).replace(tzinfo=ET)
+            for d in (spec.get("days") or ["2026-11-16"])]
+    tickers = spec.get("tickers") or {}
+    thin_days = int(spec.get("thin_days", 0))
+    out: dict[str, list[Bar]] = {t: [] for t in tickers}
+    shared_rng = random.Random(f"shared:{spec.get('returns_seed', 11)}")
+    count = int(spec.get("returns_count", 26))
+    for i, day in enumerate(days):
+        info = cal.local_session(to_et(day).date())
+        open_dt, close_dt = info.open_dt(), info.close_dt()
+        if open_dt is None or close_dt is None:
+            raise HarnessError(f"bars scenario: {day} is not a trading day")
+        volume = 1_000.0 if i < thin_days else 2_000_000.0
+        returns = [shared_rng.uniform(-0.004, 0.008) for _ in range(count)]
+        for ticker, tspec in tickers.items():
+            price = out[ticker][-1].close if out[ticker] else float(tspec.get("start", 100.0))
+            rng = random.Random(f"{ticker}:{to_et(day).date().isoformat()}:{tspec.get('seed', 7)}")
+            end = open_dt + timedelta(minutes=15)
+            for r in returns:
+                if end > close_dt:
+                    break
+                open_ = price
+                if "amp" in tspec:
+                    price = round(price * (1.0 + float(tspec["amp"]) * r), 4)
+                else:
+                    wiggle = float(tspec.get("wiggle", 0.01))
+                    price = round(price + float(tspec.get("step", 0.05))
+                                  + rng.uniform(-wiggle, wiggle) * price, 4)
+                vol = volume if "amp" in tspec else round(
+                    float(tspec.get("volume", volume)) * rng.uniform(0.7, 1.4), 0)
+                out[ticker].append(_scenario_bar(ticker, end, open_=open_,
+                                                 close=price, volume=vol))
+                end += timedelta(minutes=15)
+    return out
+
+
+class BarsTransport:
+    """Scripted agents for bar replays. The proposal asks for `target` (default
+    50% — far above every cap) so any fill proves the deterministic sizing
+    anchored the agent down; `hold: true` scripts patience instead. `fail`
+    lists roles/tasks that raise AgentError (exits must survive without them)."""
+
+    def __init__(self, target: float = 0.5, hold: bool = False,
+                 fail: list[str] | None = None):
+        self.target = float(target)
+        self.hold = hold
+        self.fail = set(fail or [])
+        self.calls: list[tuple[str, str]] = []
+
+    def _proposal(self, context: dict[str, Any], ids: list[str]) -> dict[str, Any]:
+        quote = context.get("quote") or {}
+        return {"action": "hold" if self.hold else "buy",
+                "ticker": context.get("ticker", ""),
+                "target_weight": 0.0 if self.hold else self.target,
+                "thesis": "scripted bar-replay thesis",
+                "thesis_evidence_ids": list(ids),
+                "invalidation": "scripted invalidation", "horizon": "days",
+                "confidence": 0.7, "cited_evidence_ids": list(ids),
+                "reference_price": float(quote.get("price") or 100.0)}
+
+    def dispatch(self, role: str, task: str, context: dict[str, Any],
+                 timeout: float) -> tuple[dict[str, Any], int]:
+        self.calls.append((role, task))
+        if role in self.fail or task in self.fail:
+            raise AgentError(f"harness fault: {role}/{task} unavailable")
+        ticker = str(context.get("ticker", ""))
+        if task in ("propose", "revise"):
+            ids = [e["id"] for e in (context.get("evidence") or []) if "id" in e][:3]
+            return self._proposal(context, ids), 100
+        if task == "repair":
+            return self._proposal(context, context.get("available_evidence_ids") or []), 100
+        if task == "critique":
+            return {"summary": "scripted critic", "failure_modes": [],
+                    "contradictory_evidence": [], "missing_assumptions": [],
+                    "evidence_gaps": [], "missing_evidence_queries": [],
+                    "severity": 0.0, "recommend_revision": False, "evidence_ids": []}, 50
+        if task == "assess_threshold":
+            return {"ticker": "portfolio", "investigate": False, "risk_level": 0.0,
+                    "reason": "scripted assessment", "trigger_type": "drawdown",
+                    "evidence_ids": [], "abstain": False, "abstain_reason": None}, 50
+        if role == "news_macro_analyst":
+            return {"ticker": ticker, "summary": "ok", "material_events": [],
+                    "macro_backdrop": "", "confidence": 0.5}, 10
+        if role == "fundamental_analyst":
+            return {"ticker": ticker, "summary": "ok",
+                    "financial_health": {"assessment": "ok", "evidence_ids": []},
+                    "positive_factors": [], "negative_factors": [], "confidence": 0.5}, 10
+        return {"ticker": ticker, "trend": "sideways", "vwap_read": "",
+                "momentum_read": "", "evidence_ids": [], "confidence": 0.5}, 10
+
+
+def _bar_news(spec: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Scenario news with RECORDED interpretations (deterministic, no LLM):
+    {at, tickers, title?, sentiment, importance, uncertainty, source}."""
+    out = []
+    for n in spec:
+        at = parse_utc(str(n["at"]))
+        for ticker in n.get("tickers") or []:
+            title = str(n.get("title") or f"{ticker} catalyst")
+            text = str(n.get("text") or title)
+            out.append({"at": at,
+                        "item": {"source": str(n.get("source", "news")),
+                                 "tickers": [ticker], "title": title, "text": text,
+                                 "normalized": text, "event_type": "news",
+                                 "is_official": False, "url": ""},
+                        "interpretation": {
+                            "ticker": ticker, "relevant": True,
+                            "sentiment": str(n.get("sentiment", "bullish")),
+                            "category": "earnings", "thesis_impact": "supports",
+                            "importance": float(n.get("importance", 0.8)),
+                            "supporting_evidence": [title],
+                            "uncertainty": float(n.get("uncertainty", 0.1)),
+                            "abstain": False,
+                            "reasoning_summary": "recorded scenario interpretation",
+                            "source": str(n.get("source", "news"))}})
+    return out
+
+
+class BarRun:
+    """One bars-mode scenario: synthetic path -> real Runtime -> report + audits."""
+
+    def __init__(self, scenario: dict[str, Any]):
+        self.scenario = scenario
+        self.id = str(scenario.get("id", "bars"))
+        spec = scenario.get("bars") or {}
+        if not spec.get("tickers"):
+            raise HarnessError(f"scenario {self.id}: bars mode needs bars.tickers")
+        self.bars = scenario_bars(spec)
+        self.config = harness_config(scenario.get("config") or {})
+        agent = scenario.get("agent") or {}
+        self.transport = BarsTransport(target=float(agent.get("target", 0.5)),
+                                       hold=bool(agent.get("hold", False)),
+                                       fail=list(agent.get("fail") or []))
+        self.replay = BarReplay(self.bars, config=self.config,
+                                news=_bar_news(scenario.get("news") or []),
+                                transport=self.transport,
+                                instruments=scenario.get("instruments"))
+        self._seed(scenario.get("seed") or {})
+
+    def _seed(self, seed: dict[str, Any]) -> None:
+        """Pre-run state: holdings bought at the first bar, and risk observations
+        stamped at the first boundary so the risk engine sees them on tick 1."""
+        first = self.replay.boundaries[0]
+        for pos in seed.get("positions") or []:
+            self.replay.broker.submit_order(OrderRequest(
+                ticker=str(pos["ticker"]), side="buy", quantity=float(pos["quantity"]),
+                order_type="market", client_order_id=f"harness-seed-{self.id}-{pos['ticker']}"))
+        for obs in seed.get("risk_observations") or []:
+            ticker = str(obs["ticker"])
+            risk_type = str(obs.get("risk_type", "news_severity"))
+            record = RiskObservation(
+                ticker=ticker, scope="ticker", risk_type=risk_type,
+                provenance=provenance_key(ticker, risk_type, str(obs.get("origin", "harness"))),
+                severity=float(obs["severity"]), evidence_ids=[])
+            self.replay.store.append("risk_observation", record.to_payload(),
+                                     producer="harness", subject=ticker,
+                                     effective_at=first, recorded_at=first)
+
+    def run(self) -> dict[str, Any]:
+        report = self.replay.run()
+        report["agent_calls"] = len(self.transport.calls)
+        report["audits"] = self.audits(report)
+        report["reasons"] = self._reasons()
+        return report
+
+    def _reasons(self) -> list[str]:
+        store = self.replay.store
+        reasons = [t.payload.get("reason", "")
+                   for t in store.query(type="decision_transition", limit=100000)]
+        reasons += [t.payload.get("reason", "")
+                    for t in store.query(type="order_transition", limit=100000)]
+        # risk/pipeline notifications land in the notifier's log, not the decision log
+        return reasons + list(self.replay.runtime.notifier.sent)
+
+    def entry_triggers(self) -> list[dict[str, Any]]:
+        out = []
+        for rec in self.replay.store.query(type="decision", limit=100000):
+            for trigger in (rec.payload.get("trigger") or {}).get("triggers") or []:
+                if trigger.get("kind") == "leaderboard_entry":
+                    out.append(trigger)
+        return out
+
+    def audits(self, report: dict[str, Any]) -> dict[str, bool]:
+        """Leaderboard/risk invariants read back from the evidence store — the
+        scenario declares which ones must hold via expect.audits."""
+        store = self.replay.store
+        triggers = self.entry_triggers()
+        cap = float(self.config.get("leaderboard.sizing.max_target_weight", 0.08))
+        max_new = int(self.config.get("leaderboard.entry.max_new_per_bar", 2))
+        needed = int(self.config.get("leaderboard.entry.consecutive_bars", 2))
+        per_bar: dict[str, int] = {}
+        for t in triggers:
+            per_bar[t["as_of"]] = per_bar.get(t["as_of"], 0) + 1
+        anchored = [r.payload for r in store.query(type="extraction", limit=100000)
+                    if r.payload.get("kind") == "entry_anchor"]
+        fills = report.get("fill_detail") or []
+        out = {
+            # every fill came from a ranked, sized leaderboard entry
+            "all_fills_ranked": all(
+                [t["kind"] for t in
+                 (store.get(f["decision_id"]).payload.get("trigger") or {}).get("triggers", [])]
+                == ["leaderboard_entry"] for f in fills) if fills else True,
+            "entry_weights_capped": all(t["target_weight"] <= cap + 1e-9 for t in triggers),
+            "agent_targets_anchored": bool(anchored) and all(
+                a["sized_target_weight"] < a["agent_target_weight"] for a in anchored),
+            "max_entries_per_bar": all(n <= max_new for n in per_bar.values()),
+            "cash_floor_held": report.get("min_cash_pct", 1.0) >= float(
+                self.config.get("leaderboard.cash.hard_floor_pct", 0.15)) - 1e-9,
+        }
+        # persistence is proven by the ranking record, not the trigger alone
+        snaps = [r.payload for r in store.query(type="leaderboard_snapshot", limit=100000)]
+        ready = [s for s in snaps if s.get("entry_ready")]
+        out["rank_persistence"] = (not triggers) or (
+            bool(ready) and all(s.get("persistence", 0) >= needed for s in ready))
+        out["no_buy_fills"] = all(f["side"] == "sell" for f in fills) if fills else True
+        out["news_block_recorded"] = any(
+            r.payload.get("provenance", "").endswith(":leaderboard_news")
+            for r in store.query(type="risk_observation", limit=100000))
+        return out
+
+    def close(self) -> None:
+        self.replay.close()
 
 
 # -- scenario feed --------------------------------------------------------------
@@ -792,11 +1069,38 @@ def check_expectations(expect: dict[str, Any], summary: dict[str, Any]) -> list[
     out = []
     for key, wanted in expect.items():
         if key == "reasons_contain":
-            joined = "\n".join(summary["reasons"])
+            joined = "\n".join(summary.get("reasons") or [])
             for needle in wanted:
                 out.append({"key": f"reasons_contain {needle!r}", "expected": True,
                             "observed": needle in joined,
                             "pass": needle in joined})
+            continue
+        if key == "audits":
+            observed = summary.get("audits") or {}
+            for name, flag in wanted.items():
+                ok = bool(observed.get(name)) == bool(flag)
+                out.append({"key": f"audit {name}", "expected": flag,
+                            "observed": observed.get(name), "pass": ok})
+            continue
+        if key == "no_fills_for":
+            observed = sorted({f["ticker"] for f in summary.get("fill_detail") or []}
+                              & set(wanted))
+            out.append({"key": key, "expected": [], "observed": observed,
+                        "pass": not observed})
+            continue
+        if key == "decision_kinds":
+            observed = summary.get("decision_kinds") or {}
+            ok = all(observed.get(k, 0) >= v for k, v in wanted.items())
+            out.append({"key": key, "expected": wanted, "observed": observed, "pass": ok})
+            continue
+        # numeric bounds: "min_cash_pct>=" / "fills<=" style keys
+        op = next((s for s in (">=", "<=") if key.endswith(s)), None)
+        if op:
+            base = key[:-2]
+            observed = summary.get(base)
+            ok = observed is not None and (observed >= wanted if op == ">="
+                                           else observed <= wanted)
+            out.append({"key": key, "expected": wanted, "observed": observed, "pass": bool(ok)})
             continue
         if key not in summary:
             out.append({"key": key, "expected": wanted, "observed": None,
@@ -929,6 +1233,69 @@ def _run_scenarios(selected: list[dict[str, Any]], *, mode: str, max_orders: int
     return 1 if any(r["failed"] for r in results) else 0
 
 
+def render_bars_report(results: list[dict[str, Any]]) -> str:
+    lines = ["moomoo-bot replay harness — mode=bars (full Phase 5 runtime, synthetic bars)",
+             f"run at {to_utc_iso(now_utc())}", ""]
+    for result in results:
+        verdict = "PASS" if result["failed"] == 0 else "FAIL"
+        s = result["summary"]
+        lines.append(f"=== {result['scenario']} [{verdict}] "
+                     f"({result['failed']} failed / {result['checked']} checked) ===")
+        lines.append(f"bars={s['bars']} days={s['days']} tickers={s['tickers']} "
+                     f"capital={s['capital']:.0f} final_equity={s['final_equity']:.2f}")
+        lines.append(f"orders={s['orders']} fills={s['fills']} decisions={s['decisions']} "
+                     f"kinds={s['decision_kinds']} agent_calls={s['agent_calls']}")
+        lines.append(f"cash avg={s['avg_cash_pct']:.3f} min={s['min_cash_pct']:.3f} "
+                     f"max_single={s['max_single_pct']:.3f}")
+        lines.append("expected vs observed:")
+        for check in result["checks"]:
+            mark = "PASS" if check["pass"] else "FAIL"
+            lines.append(f"  {mark} {check['key']:<28} "
+                         f"expected={check['expected']!r} observed={check['observed']!r}")
+        if not result["checks"]:
+            lines.append("  (scenario declares no expectations)")
+        lines.append("")
+    failed = sum(r["failed"] for r in results)
+    lines.append(f"{len(results)} scenario(s), {failed} failed expectation(s)")
+    lines.append("Scripted agents demonstrate mechanics, not model judgment. One synthetic "
+                 "path through the live code — an upper bound on edge, not an estimate.")
+    lines.append(f"Reports: {REPORT_DIR}")
+    lines.append("Remove this harness with: rm -rf replay tests/test_replay_harness.py")
+    return "\n".join(lines)
+
+
+def _run_bar_scenarios(selected: list[dict[str, Any]], *, report_name: str) -> int:
+    results = []
+    for scenario in selected:
+        run = BarRun(scenario)
+        try:
+            summary = run.run()
+            trace = {"scenario": run.id, "config_hash": run.config.hash,
+                     "boundaries": [to_utc_iso(b) for b in run.replay.boundaries],
+                     "entry_triggers": run.entry_triggers(),
+                     "fill_detail": summary.get("fill_detail"),
+                     "audits": summary.get("audits"),
+                     "equity_curve": summary.get("equity_curve"),
+                     "vs_control": summary.get("vs_control")}
+        finally:
+            run.close()
+        checks = check_expectations(scenario.get("expect") or {}, summary)
+        results.append({"scenario": run.id, "summary": summary, "trace": trace,
+                        "checks": checks, "failed": sum(1 for c in checks if not c["pass"]),
+                        "checked": len(checks)})
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    out_dir = REPORT_DIR / f"{report_name}-{stamp}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for result in results:
+        (out_dir / f"{result['scenario']}.trace.json").write_text(
+            json.dumps(result["trace"], indent=2, default=str), encoding="utf-8")
+    report = render_bars_report(results)
+    (out_dir / "report.txt").write_text(report, encoding="utf-8")
+    print(report)
+    print(f"\nreport: {out_dir / 'report.txt'}")
+    return 1 if any(r["failed"] for r in results) else 0
+
+
 def _preflight(account: str | None) -> int:
     """Read-only: verify the pinned account and read broker state. No orders."""
     guard = build_paper_client(account=account, max_orders=0)
@@ -967,13 +1334,15 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     for name, help_text in (("list", "list scenario ids"),
                             ("run", "offline replay (default; no network, no orders)"),
+                            ("bars", "offline bar replay through the full Phase 5 runtime"),
                             ("preflight", "read-only MCP account/quote check; never orders"),
                             ("paper", "live MCP paper execution on 5828025 (explicit)")):
         p = sub.add_parser(name, help=help_text)
         if name != "preflight":
             p.add_argument("--scenario", help="comma-separated ids; repeats/reorder allowed")
         p.add_argument("--scenarios", type=Path, help="extra scenario YAML to merge")
-        p.add_argument("--account", help=f"must be {HARNESS_ACCOUNT}; anything else is refused")
+        if name in ("preflight", "paper"):
+            p.add_argument("--account", help=f"must be {HARNESS_ACCOUNT}; anything else is refused")
         if name == "paper":
             p.add_argument("--max-orders", type=int, required=True,
                            help="hard cap on paper orders for this run")
@@ -983,10 +1352,13 @@ def main(argv: list[str] | None = None) -> int:
     scenarios = load_scenarios(*paths)
     if args.command == "list":
         for sid, s in scenarios.items():
-            print(f"{sid:<24} {s.get('description', '')}")
+            print(f"{sid:<24} [{s.get('mode') or 'offline'}] {s.get('description', '')}")
         return 0
     if args.command == "preflight":
         return _preflight(args.account)
+    if args.command == "bars":
+        selected = _select(getattr(args, "scenario", None), scenarios, "bars")
+        return _run_bar_scenarios(selected, report_name="bars")
     selected = _select(getattr(args, "scenario", None), scenarios,
                        "paper" if args.command == "paper" else "offline")
     if args.command == "paper":
@@ -997,7 +1369,7 @@ def main(argv: list[str] | None = None) -> int:
         return _run_scenarios(selected, mode="paper", max_orders=args.max_orders,
                               account=args.account, report_name="paper")
     return _run_scenarios(selected, mode="offline", max_orders=0,
-                          account=args.account, report_name="offline")
+                          account=None, report_name="offline")
 
 
 if __name__ == "__main__":

@@ -310,6 +310,13 @@ def test_cli_refuses_unbounded_paper_execution():
         replay.main(["preflight", "--account", COMPETITION])
 
 
+def test_cli_run_and_bars_dispatch_end_to_end():
+    assert replay.main(["run", "--scenario", "aged_news_slow_lane"]) == 0
+    assert replay.main(["bars", "--scenario", "bars_cash_patience"]) == 0
+    with pytest.raises(replay.HarnessError, match="this command runs bars"):
+        replay.main(["bars", "--scenario", "duplicate_rumors"])
+
+
 def test_expectation_checker_reports_mismatches():
     summary = {"cycles": 1, "cash": 45000.005, "positions": {"NVDA": 50.0},
                "decision_states": ["filled"], "reasons": ["hold: no exposure change"],
@@ -364,13 +371,81 @@ def test_settle_waits_for_async_paper_fills_but_is_bounded(monkeypatch):
 
 
 def test_shipped_offline_scenarios_replay_green(tmp_path):
-    """The six starting scenarios are the harness's own regression suite."""
+    """The starting scenarios are the harness's own regression suite."""
     scenarios = replay.load_scenarios(replay.SCENARIOS_PATH)
     offline = [s for s in scenarios.values() if (s.get("mode") or "offline") == "offline"]
-    assert len(offline) == 6
+    assert len(offline) == 7
     failures: list[str] = []
     for scenario in offline:
         _, summary, _ = _run(scenario, tmp_path)
         failures += [f"{scenario['id']} {f}"
                      for f in _failures(scenario.get("expect") or {}, summary)]
     assert failures == []
+
+
+# -- bars mode: the full Phase 5 runtime over synthetic bars -------------------------
+
+
+def test_scenario_bars_are_deterministic_and_session_aligned():
+    spec = {"tickers": {"NVDA": {"start": 100.0, "step": 0.6, "seed": 1},
+                        "AMD": {"start": 120.0, "amp": 1.5}}}
+    first = replay.scenario_bars(spec)
+    again = replay.scenario_bars(spec)
+    assert {t: [(b.end, b.close) for b in bs] for t, bs in first.items()} == \
+           {t: [(b.end, b.close) for b in bs] for t, bs in again.items()}
+    assert len(first["NVDA"]) == 26                      # 09:45 … 16:00 ET
+    assert all(b.completed and b.period_minutes == 15 for b in first["NVDA"])
+    assert first["NVDA"][0].end == parse_utc("2026-11-16T14:45:00+00:00")
+
+
+def test_expectation_bounds_audits_and_no_fills_for():
+    summary = {"min_cash_pct": 0.9, "fills": 2,
+               "audits": {"cash_floor_held": True, "all_fills_ranked": False},
+               "fill_detail": [{"ticker": "NVDA"}, {"ticker": "AMD"}]}
+    checks = replay.check_expectations(
+        {"min_cash_pct>=": 0.15, "fills<=": 2, "fills>=": 3,
+         "audits": {"cash_floor_held": True, "all_fills_ranked": True},
+         "no_fills_for": ["SMCI"], "decision_kinds": {"leaderboard_entry": 1}},
+        {**summary, "decision_kinds": {"leaderboard_entry": 2}})
+    by_key = {c["key"]: c["pass"] for c in checks}
+    assert by_key["min_cash_pct>="] and by_key["fills<="]
+    assert not by_key["fills>="]
+    assert by_key["audit cash_floor_held"] and not by_key["audit all_fills_ranked"]
+    assert by_key["no_fills_for"] and by_key["decision_kinds"]
+    blocked = replay.check_expectations({"no_fills_for": ["NVDA"]}, summary)
+    assert not blocked[0]["pass"]
+
+
+@pytest.mark.slow
+def test_shipped_bars_scenarios_replay_green():
+    """Leaderboard flow + new risk rules through the REAL runtime, offline."""
+    scenarios = replay.load_scenarios(replay.SCENARIOS_PATH)
+    bars = [s for s in scenarios.values() if s.get("mode") == "bars"]
+    assert len(bars) == 9
+    failures: list[str] = []
+    for scenario in bars:
+        run = replay.BarRun(scenario)
+        try:
+            summary = run.run()
+        finally:
+            run.close()
+        failures += [f"{scenario['id']} {f}"
+                     for f in _failures(scenario.get("expect") or {}, summary)]
+    assert failures == []
+
+
+@pytest.mark.slow
+def test_bars_mode_opens_no_socket(monkeypatch):
+    def _no_socket(*args, **kwargs):
+        raise AssertionError("bars mode must never touch the network")
+    monkeypatch.setattr(socket, "socket", _no_socket)
+    scenario = {"id": "netcheck", "mode": "bars",
+                "bars": {"tickers": {"NVDA": {"start": 100.0, "step": 0.6, "seed": 1}}},
+                "news": [{"at": "2026-11-16T09:45:00-05:00", "tickers": ["NVDA"]}]}
+    run = replay.BarRun(scenario)
+    try:
+        summary = run.run()
+    finally:
+        run.close()
+    assert summary["bars"] == 26
+    assert run.replay.store.path == ":memory:"
