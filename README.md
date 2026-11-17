@@ -1,7 +1,7 @@
 # moomoo-bot
 
 LLM paper trading bot for US equities via the MooMoo OpenAPI MCP connector — **paper only**.
-Implements PRD v1.1 (`../Project_PRD_MooMoo.md`) per `../implementation-plan.md`.
+Implements PRD v1.1 (`Project_PRD_MooMoo.md`) per `IMPLEMENTATION_PLAN.md`.
 
 Deterministic application plumbing + guardrails; Qoder Cloud Agents do the
 research and judgment. Python 3.12, asyncio single process, SQLite evidence store.
@@ -22,9 +22,9 @@ are enforced in code on every entry and never block an exit — see
 
 ## Status — intraday leaderboard (P1–P8)
 
-The leaderboard plan (`../871179e3/IMPLEMENTATION_PLAN.md`) adds a ranked,
+The leaderboard plan (`IMPLEMENTATION_PLAN.md`) adds a ranked,
 volatility-sized entry pipeline on top of the S-series plumbing. All eight phases
-are implemented and tested (939 tests).
+are implemented and tested (1008 tests across the whole suite).
 
 | Phase | Deliverable | State |
 | --- | --- | --- |
@@ -41,6 +41,22 @@ Open items: basket seed lists and ETF holdings are manual snapshots (refresh
 weekly); `execution.cost_model.fee_per_order` stays 0.0 until S1 gate 4 reports
 paper fees; sentiment confidence is uncalibrated; knob calibration needs recorded
 sessions (see below).
+
+## Status — Phase 5 (S17: integration, hardening, paper soak)
+
+| Deliverable | State |
+| --- | --- |
+| Single-instance lock (`<store>.lock`, OS-held, crash-safe); startup gated on intent-ledger reconciliation | Done, tested |
+| End-to-end wiring incl. weekly digest delivery (repo file + Telegram, exactly-once per date) and live Telegram notifications | Done, tested |
+| Operator commands over Telegram (`/pause` variants, `/resume`, `/flatten`, `/kill`; operator-chat-only; stale offline commands discarded on restart) | Done, tested |
+| Agent output contracts (`src/moomoo_bot/contracts/`): schema + supplied-evidence validation before research is used; application-owned reference prices; PM investigations restricted to candidate tickers | Done, tested |
+| Failure injection: agent timeout/invalid output, gateway drop, crash mid-order, stale data, budget exhaustion — all logged, nothing silent | Done, tested |
+| Exits never trapped: with every agent disabled, hard-event risk close, flatten, kill and risk exits under kill all function | Done, tested |
+| Operator runbook (`docs/runbook.md`): start/stop, connector re-auth, resume after kill, digest location, soak procedure; gate-fallback audit; `scripts/audit_trace.py` read-only traceability audit | Done, tested |
+| Unattended paper soak through a full session | **Pending** — needs `config/secrets.yaml` + passed S1 gates; procedure in the runbook |
+
+Paper account reachability re-verified 2026-11-18 via the moomoo MCP connector:
+5830191 = the challenge account, $100,000 cash, no positions.
 
 ## Setup
 
@@ -115,6 +131,7 @@ src/moomoo_bot/
                           compare_configs + the durable comparison log
 scripts/probe_gates.py    §17.2 verification gates
 scripts/leaderboard.py    read-only leaderboard table/summary/JSON (cannot trade)
+scripts/audit_trace.py    read-only order→decision→evidence trace audit (S17 soak)
 scripts/calibrate.py      logged replay comparisons of the spec's unvalidated knobs
 docs/competition-rules.md challenge rules, where each is enforced, interpretations
 tests/                    broker wrapper, DST week, half-day, holiday, overnight gap,
@@ -130,12 +147,14 @@ uv run python -m moomoo_bot.runtime               # supervised loop (runtime.tic
 uv run python scripts/leaderboard.py --summary    # read-only rank check
 ```
 
-The loop refuses to start without `broker.paper_acc_id` (5830191) and reconciles
-the intent ledger before it may submit anything. One tick, in order: portfolio
-refresh → feed poll → triggers → bar close (sweep, correlation, ranking, entry
-pipeline) → scheduled reviews → risk → decision cycles → execution drain → order
-poll → MOO exits → liveness. A tick that raises is alerted and the loop continues;
-stale state blocks entries but never a risk exit.
+The loop refuses to start without `broker.paper_acc_id` (5830191), holds a
+single-instance lock on the store, and reconciles the intent ledger before it
+may submit anything. One tick, in order: operator commands → portfolio refresh →
+feed poll → triggers → bar close (sweep, correlation, ranking, entry pipeline) →
+scheduled reviews → risk → decision cycles → execution drain → order poll → MOO
+exits → weekly digest (Friday after close) → liveness. A tick that raises is
+alerted and the loop continues; stale state blocks entries but never a risk exit.
+Operator procedures live in [docs/runbook.md](docs/runbook.md).
 
 ## Replay and calibration
 
@@ -167,9 +186,10 @@ only exercises the machinery.
 - Time semantics (`clock.py`, `calendar.py`)
 - `provenance_key` = `<scope>:<risk_type>:<origin>`
 
-The leaderboard work is **additive only**: three new record types (`bar`,
-`leaderboard_snapshot`, `correlation_snapshot`), one new extraction kind
-(`entry_anchor`), and new `leaderboard:` / `runtime:` / `replay:` config blocks.
+The leaderboard work is **additive only**: new record types (`bar`,
+`leaderboard_snapshot`, `correlation_snapshot`, and S17's `digest`), one new
+extraction kind (`entry_anchor`), and new `leaderboard:` / `runtime:` / `replay:`
+config blocks.
 No existing type, state name, envelope field or reader changed, so old rows and
 old readers keep working. New decision states were not added — entries reuse the
 existing lifecycle, and a refused entry is an `abandoned` decision with a reason.

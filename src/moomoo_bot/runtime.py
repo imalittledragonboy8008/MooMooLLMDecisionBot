@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
+import os
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -44,7 +46,8 @@ from .features import FeatureEngine, IntradayFeatures
 from .feeds import FeedRunner, build_connectors, default_http_get
 from .interpret import BudgetLedger, InterpretationWorker, QcaClient, UnconfiguredTransport
 from .laya import Laya
-from .operator import ControlState, OperatorControls, TelegramNotifier
+from .measurement import VirtualBook, generate_digest, render_digest
+from .operator import ControlState, OperatorControls, TelegramNotifier, TelegramTransport
 from .orchestrator import EntryPipeline, Orchestrator
 from .portfolio import PortfolioState
 from .ranking import Leaderboard
@@ -57,6 +60,43 @@ from .validation import ProposalValidator
 log = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+class InstanceLockError(RuntimeError):
+    pass
+
+
+@contextlib.contextmanager
+def single_instance_lock(store_path: str | Path):
+    """§17.1: one order-submitting process per store. The lock is held by the
+    OS, so even kill -9 releases it — a crashed run never strands a lock file."""
+    lock_path = Path(str(store_path) + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(lock_path, "a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        raise InstanceLockError(
+            f"another moomoo-bot instance holds {lock_path} — only one "
+            "order-submitting process may run per store") from exc
+    try:
+        yield lock_path
+    finally:
+        handle.close()
+
+
+def resolve_store_path(config_path: str | Path, store_path: str | Path | None = None) -> Path:
+    if store_path:
+        return Path(store_path)
+    cfg = ConfigManager(config_path).current()
+    return REPO_ROOT / cfg.get("store.path", "data/evidence.sqlite3")
 
 
 class LiveConfig:
@@ -108,6 +148,7 @@ class Runtime:
                  baskets: BasketManager | None = None,
                  client: QcaClient | None = None,
                  notifier: TelegramNotifier | None = None,
+                 telegram: TelegramTransport | None = None,
                  secrets: Secrets | None = None,
                  connectors: dict[str, object] | None = None,
                  laya: Laya | None = None,
@@ -123,6 +164,8 @@ class Runtime:
         self.calendar = calendar or MarketCalendar()
         self.baskets = baskets or BasketManager(resolve_baskets_path(cfg))
         self.notifier = notifier or TelegramNotifier(cfg, now=now)
+        self._telegram = telegram
+        self._telegram_primed = telegram is None
         self._alert = alert or (lambda message: self.notifier.notify(message, "alert"))
         # every ranked basket name needs a quote and instrument facts, not just
         # the five-name research universe — otherwise it fails eligibility closed
@@ -291,9 +334,77 @@ class Runtime:
             ran.append(cycle.cycle_id)
         return ran
 
+    def maybe_emit_digest(self, *, now: datetime | None = None) -> str | None:
+        """Weekly digest (§16.5): after the close on the configured weekday,
+        written to a repo file and Telegram. The stored digest record makes it
+        exactly-once per date, even across restarts."""
+        now = now or self._now()
+        et = to_et(now)
+        if et.isoweekday() != int(self.config.get("measurement.digest_weekday", 5)):
+            return None
+        if not self.calendar.is_trading_day(et.date()):
+            return None
+        close_dt = self.calendar.session(et.date()).close_dt()
+        if close_dt is None or et < close_dt:
+            return None
+        day_iso = et.date().isoformat()
+        if self.store.latest("digest", subject=day_iso) is not None:
+            return None
+        cfg = self.config.current() if hasattr(self.config, "current") else self.config
+        start = et.date() - timedelta(days=et.isoweekday() - 1)  # Monday of this week
+        control = VirtualBook(self.store, cfg, self.calendar, now=self._now)
+        spy = (VirtualBook(self.store, cfg, self.calendar, tickers=["SPY"], now=self._now)
+               if cfg.get("measurement.control_spy_arm", True) else None)
+        digest = generate_digest(self.store, cfg, self.calendar, control=control, spy=spy,
+                                 start=start, end=et.date(), now=self._now)
+        text = render_digest(digest)
+        directory = Path(cfg.get("measurement.digest_dir", "data/digests"))
+        if not directory.is_absolute():
+            directory = REPO_ROOT / directory
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"digest-{day_iso}.txt"
+        path.write_text(text, encoding="utf-8")
+        self.store.append("digest", digest, producer="measurement", subject=day_iso,
+                          effective_at=now)
+        self.notifier.notify(text, "digest")
+        return str(path)
+
+    def poll_operator_commands(self) -> list[str]:
+        """Telegram operator commands (§13). Runs even when the gateway is
+        down — kill/flatten must never depend on broker reachability."""
+        if self._telegram is None:
+            return []
+        if not self._telegram_primed:
+            self._telegram.drain()  # stale offline commands never fire on restart
+            self._telegram_primed = True
+            return []
+        handled: list[str] = []
+        for command, arg in self._telegram.poll_commands():
+            if command == "pause":
+                variant = arg or "stop_entries"
+                if variant not in ("stop_entries", "cancel_orders", "flatten"):
+                    self.notifier.notify(
+                        "usage: /pause [stop_entries|cancel_orders|flatten]", "control")
+                    continue
+                self.controls.pause(variant)
+            elif command == "resume":
+                self.controls.resume()
+            elif command == "flatten":
+                self.controls.flatten()
+            elif command == "kill":
+                self.controls.kill()
+            else:
+                self.notifier.notify(
+                    f"unknown command /{command} — try /pause /resume /flatten /kill",
+                    "control")
+                continue
+            handled.append(command)
+        return handled
+
     def tick(self, *, now: datetime | None = None) -> dict[str, Any]:
         now = now or self._now()
         report: dict[str, Any] = {"as_of": to_utc_iso(now)}
+        report["operator_commands"] = self.poll_operator_commands()
         snapshot = self.portfolio.refresh()
         report["state_fresh"] = self.portfolio.is_fresh()
         if snapshot is None:
@@ -316,6 +427,7 @@ class Runtime:
         report["orders"] = self.execution.drain()
         self.execution.poll_orders()
         report["moo_exits"] = self.execution.submit_moo_exits()
+        report["digest"] = self.maybe_emit_digest(now=now)
         report["liveness_alert"] = self.controls.check_liveness()
         return report
 
@@ -350,12 +462,25 @@ def build_live(*, config_path: str | Path = DEFAULT_CONFIG_PATH,
     """Live wiring: moomoo MCP proxy transport scoped to the pinned paper account."""
     manager = ConfigManager(config_path)
     cfg = manager.current()
+    secrets = Secrets(secrets_path)
     session = BrokerSession(
-        build_transport(cfg, Secrets(secrets_path)),
+        build_transport(cfg, secrets),
         backoff_seconds=cfg.get("broker.reconnect_backoff_seconds"))
-    path = Path(store_path) if store_path else REPO_ROOT / cfg.get("store.path", "data/evidence.sqlite3")
+    notifier = None
+    telegram = None
+    if cfg.get("notifications.telegram_enabled", False):
+        token = secrets.get("telegram.bot_token")
+        chat_id = secrets.get("telegram.chat_id")
+        if token and chat_id:
+            telegram = TelegramTransport(token, chat_id)
+            notifier = TelegramNotifier(cfg, send=telegram.send)
+        else:
+            log.warning("notifications.telegram_enabled but telegram.bot_token/"
+                        "chat_id missing from secrets — notifications log only")
+    path = resolve_store_path(config_path, store_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    return Runtime(EvidenceStore(path), manager, session)
+    return Runtime(EvidenceStore(path), manager, session,
+                   notifier=notifier, telegram=telegram, secrets=secrets)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -368,18 +493,25 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
-    runtime = build_live(config_path=args.config, secrets_path=args.secrets, store_path=args.store)
+    runtime = None
     try:
-        if args.once:
-            started = runtime.start()
-            report = runtime.tick()
-            print(json.dumps({"start": started, "tick": report}, indent=2, default=str))
-            return 0
-        asyncio.run(runtime.run(tick_seconds=args.tick_seconds))
+        with single_instance_lock(resolve_store_path(args.config, args.store)):
+            runtime = build_live(config_path=args.config, secrets_path=args.secrets,
+                                 store_path=args.store)
+            if args.once:
+                started = runtime.start()
+                report = runtime.tick()
+                print(json.dumps({"start": started, "tick": report}, indent=2, default=str))
+                return 0
+            asyncio.run(runtime.run(tick_seconds=args.tick_seconds))
+    except InstanceLockError as exc:
+        log.error("%s", exc)
+        return 1
     except KeyboardInterrupt:
         log.info("interrupted — shutting down")
     finally:
-        runtime.close()
+        if runtime is not None:
+            runtime.close()
     return 0
 
 

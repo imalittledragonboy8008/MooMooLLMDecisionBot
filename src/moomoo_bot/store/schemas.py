@@ -36,6 +36,8 @@ RECORD_TYPES = (
     "bar",
     "leaderboard_snapshot",
     "correlation_snapshot",
+    # additive (S17): weekly measurement digest, one record per covered date
+    "digest",
 )
 
 # -- decision state machine (§8.2, persisted names) ---------------------------

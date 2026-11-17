@@ -413,3 +413,74 @@ def test_flatten_cancels_fragile_pending_exit(env):
     result = e["controls"].flatten()
     assert result["exited"]
     assert not [p for p in e["portfolio"].refresh().positions if p.quantity > 0]
+
+
+# -- S17: live Telegram transport (§13 wiring) -----------------------------------
+
+
+def test_transport_send_chunks_and_never_raises():
+    from moomoo_bot.operator import TelegramTransport
+    posts = []
+
+    def post(url, payload):
+        posts.append((url, payload))
+        if len(posts) == 2:
+            raise OSError("telegram down")
+        return b'{"ok": true}'
+
+    t = TelegramTransport("TOKEN", "42", http_post=post)
+    t.send("x" * 9000)
+    assert len(posts) == 3  # 4000-char chunks; the failed chunk did not stop the rest
+    assert all(url.endswith("/sendMessage") and p["chat_id"] == "42" for url, p in posts)
+    assert [len(p["text"]) for _, p in posts] == [4000, 4000, 1000]
+
+
+def test_transport_polls_only_operator_chat_and_advances_offset():
+    import json as _json
+    import urllib.parse
+    from moomoo_bot.operator import TelegramTransport
+    urls = []
+    updates = [
+        {"update_id": 10, "message": {"chat": {"id": 42}, "text": "/pause flatten"}},
+        {"update_id": 11, "message": {"chat": {"id": 99}, "text": "/kill"}},
+        {"update_id": 12, "message": {"chat": {"id": 42}, "text": "hello"}},
+        {"update_id": 13, "message": {"chat": {"id": 42}, "text": "/kill@my_bot"}},
+    ]
+
+    def get(url):
+        urls.append(url)
+        offset = int(urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["offset"][0])
+        pending = [u for u in updates if u["update_id"] >= offset]
+        return _json.dumps({"ok": True, "result": pending}).encode()
+
+    t = TelegramTransport("TOKEN", "42", http_get=get)
+    assert t.poll_commands() == [("pause", "flatten"), ("kill", "")]
+    assert t.poll_commands() == []
+    assert "offset=14" in urls[-1]
+
+
+def test_transport_drain_discards_offline_commands():
+    import json as _json
+    import urllib.parse
+    from moomoo_bot.operator import TelegramTransport
+    updates = [{"update_id": 5, "message": {"chat": {"id": 42}, "text": "/flatten"}}]
+
+    def get(url):
+        offset = int(urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["offset"][0])
+        pending = [u for u in updates if u["update_id"] >= offset]
+        return _json.dumps({"ok": True, "result": pending}).encode()
+
+    t = TelegramTransport("TOKEN", "42", http_get=get)
+    t.drain()
+    assert t.poll_commands() == []  # stale /flatten never fires after a restart
+
+
+def test_transport_outage_returns_no_commands_and_logs():
+    from moomoo_bot.operator import TelegramTransport
+
+    def broken(url):
+        raise OSError("network down")
+
+    t = TelegramTransport("TOKEN", "42", http_get=broken)
+    assert t.poll_commands() == []
+    t.send("hello")  # must not raise either

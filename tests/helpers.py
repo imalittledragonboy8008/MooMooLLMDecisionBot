@@ -145,3 +145,28 @@ def add_news(st, title, *, ticker="NVDA", source="news", sentiment="bullish",
         subject=item_id,
     )
     return item_id, interp_id
+
+def analyst_report(role: str, ticker: str) -> dict:
+    """Contract-valid read-only analyst output with no citations (always safe
+    against the supplied-evidence check, even with an empty context)."""
+    if role == "news_macro_analyst":
+        return {"ticker": ticker, "summary": "ok", "material_events": [],
+                "macro_backdrop": "", "confidence": 0.5}
+    if role == "fundamental_analyst":
+        return {"ticker": ticker, "summary": "ok",
+                "financial_health": {"assessment": "ok", "evidence_ids": []},
+                "positive_factors": [], "negative_factors": [], "confidence": 0.5}
+    return {"ticker": ticker, "trend": "sideways", "vwap_read": "", "momentum_read": "",
+            "evidence_ids": [], "confidence": 0.5}
+
+
+def critic_report(summary: str = "checked") -> dict:
+    return {"summary": summary, "failure_modes": [], "contradictory_evidence": [],
+            "missing_assumptions": [], "evidence_gaps": [], "missing_evidence_queries": [],
+            "severity": 0.0, "recommend_revision": False, "evidence_ids": []}
+
+
+def pm_report(*, ticker: str = "portfolio", investigate: bool = False) -> dict:
+    return {"ticker": ticker, "investigate": investigate, "risk_level": 0.0,
+            "reason": "stub assessment", "trigger_type": "drawdown", "evidence_ids": [],
+            "abstain": False, "abstain_reason": None}

@@ -11,7 +11,7 @@ from datetime import timedelta
 
 import pytest
 
-from helpers import DAY, bar, config_with, session_bars, store
+from helpers import DAY, analyst_report, bar, config_with, critic_report, pm_report, session_bars, store
 from moomoo_bot.bars import bar_to_payload
 from moomoo_bot.broker.fake import FakeBroker
 from moomoo_bot.broker.types import Bar, BrokerError, OrderRequest
@@ -52,13 +52,15 @@ class ReplayTransport:
             ids = [e["id"] for e in (context.get("evidence") or []) if "id" in e][:3]
             return self._proposal(context, ids), 100
         if task == "critique":
-            return {"summary": "checked", "missing_evidence_queries": []}, 50
+            return critic_report(), 50
+        if task == "assess_threshold":
+            return pm_report(), 50
         if task == "revise":
             ids = [e["id"] for e in (context.get("evidence") or []) if "id" in e][:3]
             return self._proposal(context, ids), 100
         if task == "repair":
             return self._proposal(context, context.get("available_evidence_ids") or []), 100
-        return {"view": "ok"}, 10
+        return analyst_report(role, context.get("ticker", "NVDA")), 10
 
 
 def interpretation(ticker, *, sentiment="bullish", importance=0.8, uncertainty=0.1):

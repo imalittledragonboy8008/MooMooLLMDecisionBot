@@ -379,7 +379,8 @@ measurement:
   min_decisions: 100
   min_trading_days: 60
   control_spy_arm: true
-  digest_weekday: 5                   # Friday
+  digest_weekday: 5                   # Friday (ISO weekday: Mon=1 .. Sun=7)
+  digest_dir: data/digests            # weekly digest repo files (relative to repo root)
   fee_model: broker                   # paper fees as reported; zero fees stated as limitation
 
 agents:                               # IDs/versions are public metadata; credentials stay in secrets.yaml

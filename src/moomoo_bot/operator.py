@@ -9,7 +9,10 @@ time (§15), never a bare clock time.
 
 from __future__ import annotations
 
+import json
 import logging
+import urllib.parse
+import urllib.request
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
@@ -17,6 +20,7 @@ from typing import Any
 from .calendar import MarketCalendar
 from .clock import format_dual, now_utc
 from .config import ConfigSnapshot
+from .feeds import default_http_get
 from .portfolio import PortfolioState
 from .store.decision_log import append_transition, current_state
 from .store.store import EvidenceStore
@@ -40,6 +44,68 @@ class ControlState:
 
     def cycles_blocked(self) -> bool:
         return self.killed  # pause stops entries, not research cycles (§13)
+
+
+def default_http_post(url: str, payload: dict) -> bytes:
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return resp.read()
+
+
+class TelegramTransport:
+    """Live Bot API send + command polling (§13). Credentials come from
+    secrets.yaml; a Telegram outage is logged and never traps trading.
+    Commands are accepted only from the configured operator chat."""
+
+    def __init__(self, bot_token: str, chat_id: str, *,
+                 http_get: Callable[..., bytes] | None = None,
+                 http_post: Callable[[str, dict], bytes] | None = None):
+        self._base = f"https://api.telegram.org/bot{bot_token}"
+        self._chat_id = str(chat_id)
+        self._http_get = http_get or default_http_get
+        self._http_post = http_post or default_http_post
+        self._offset = 0
+
+    def send(self, text: str) -> None:
+        for i in range(0, len(text), 4000):  # Bot API hard limit is 4096 chars
+            try:
+                self._http_post(f"{self._base}/sendMessage",
+                                {"chat_id": self._chat_id, "text": text[i:i + 4000]})
+            except Exception as exc:
+                log.error("telegram send failed: %s", exc)
+
+    def _updates(self) -> list[dict]:
+        query = urllib.parse.urlencode({"timeout": 0, "offset": self._offset,
+                                        "allowed_updates": json.dumps(["message"])})
+        try:
+            body = json.loads(self._http_get(f"{self._base}/getUpdates?{query}"))
+        except Exception as exc:
+            log.error("telegram getUpdates failed: %s", exc)
+            return []
+        updates = (body.get("result") or []) if body.get("ok") else []
+        for upd in updates:
+            self._offset = max(self._offset, int(upd.get("update_id", 0)) + 1)
+        return updates
+
+    def drain(self) -> None:
+        """Discard updates queued while the bot was offline: a stale /flatten
+        from hours ago must not fire on restart."""
+        self._updates()
+
+    def poll_commands(self) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        for upd in self._updates():
+            msg = upd.get("message") or {}
+            if str((msg.get("chat") or {}).get("id")) != self._chat_id:
+                continue
+            text = (msg.get("text") or "").strip()
+            if not text.startswith("/"):
+                continue
+            parts = text.split()
+            command = parts[0][1:].lower().split("@")[0]
+            out.append((command, parts[1].lower() if len(parts) > 1 else ""))
+        return out
 
 
 class TelegramNotifier:

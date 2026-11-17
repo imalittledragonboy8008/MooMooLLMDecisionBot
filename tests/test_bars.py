@@ -167,9 +167,9 @@ def test_payload_is_json_native():
 def test_schema_addition_is_additive_only():
     assert RECORD_TYPES[:len(LEGACY_TYPES)] == LEGACY_TYPES
     assert set(RECORD_TYPES) - set(LEGACY_TYPES) == {
-        "bar", "leaderboard_snapshot", "correlation_snapshot"}
+        "bar", "leaderboard_snapshot", "correlation_snapshot", "digest"}
     st = store()
-    for rtype in ("bar", "leaderboard_snapshot", "correlation_snapshot"):
+    for rtype in ("bar", "leaderboard_snapshot", "correlation_snapshot", "digest"):
         rid = st.append(rtype, {"ticker": "NVDA"}, producer="test", subject="NVDA",
                         effective_at=NOW, recorded_at=NOW)
         rec = st.get(rid)

@@ -17,8 +17,8 @@ import pytest
 import yaml
 
 import moomoo_bot.broker.fake as fake_mod
-from helpers import (DAY, HALF_DAY, Clock, add_news, config_with, fake_session,
-                     session_bars, store)
+from helpers import (DAY, HALF_DAY, Clock, add_news, analyst_report, config_with,
+                     critic_report, fake_session, pm_report, session_bars, store)
 from moomoo_bot.baskets import BasketManager
 from moomoo_bot.broker.fake import FakeBroker
 from moomoo_bot.broker.types import BrokerError, OrderRequest
@@ -73,13 +73,15 @@ class RuntimeTransport:
             ids = [e["id"] for e in (context.get("evidence") or []) if "id" in e][:3]
             return self._proposal(context, ids), 100
         if task == "critique":
-            return {"summary": "checked demand", "missing_evidence_queries": []}, 50
+            return critic_report("checked demand"), 50
+        if task == "assess_threshold":
+            return pm_report(), 50
         if task == "revise":
             ids = [e["id"] for e in (context.get("evidence") or []) if "id" in e][:3]
             return self._proposal(context, ids), 100
         if task == "repair":
             return self._proposal(context, context.get("available_evidence_ids") or []), 100
-        return {"view": "ok"}, 10
+        return analyst_report(role, context.get("ticker", "NVDA")), 10
 
 
 class StubFeed:
@@ -521,3 +523,172 @@ def test_reconciliation_anomaly_routes_as_safety_critical_fast_cycle(env):
     assert cycle is not None and cycle.lane == "fast"
     assert cycle.triggers[0]["kind"] == "reconciliation_anomaly"
     assert is_safety_critical(cycle.triggers[0])
+
+# -- S17: single-instance lock (§17.1) -------------------------------------------
+
+
+def test_single_instance_lock_blocks_a_second_holder(tmp_path):
+    from moomoo_bot.runtime import InstanceLockError, single_instance_lock
+    path = tmp_path / "evidence.sqlite3"
+    with single_instance_lock(path):
+        with pytest.raises(InstanceLockError):
+            with single_instance_lock(path):
+                pass
+    with single_instance_lock(path):
+        pass  # released on exit — a clean shutdown never strands the lock
+
+
+def test_main_refuses_a_second_instance_before_building(tmp_path, monkeypatch):
+    import moomoo_bot.runtime as runtime_mod
+    path = tmp_path / "evidence.sqlite3"
+
+    def refuse_build(**kwargs):
+        raise AssertionError("build_live must not run while another instance holds the lock")
+
+    monkeypatch.setattr(runtime_mod, "build_live", refuse_build)
+    with runtime_mod.single_instance_lock(path):
+        assert runtime_mod.main(["--store", str(path), "--once"]) == 1
+
+
+# -- S17: weekly digest delivery (§16.5) -----------------------------------------
+
+
+def friday_runtime(env):
+    config = config_with(universe__tickers=TICKERS,
+                         measurement__digest_dir=str(env.tmp_path / "digests"))
+    return make_runtime(env, config=config)
+
+
+def test_digest_emitted_once_after_friday_close_and_survives_restart(env):
+    rt = friday_runtime(env)
+    env.clock.advance(days=4, hours=6, minutes=30)  # Mon 10:00 -> Fri 16:30 ET
+    report = rt.tick()
+    path = report["digest"]
+    assert path is not None
+    text = (env.tmp_path / "digests" / "digest-2026-11-20.txt").read_text(encoding="utf-8")
+    assert "Weekly digest" in text and "upper bound on edge" in text
+    assert env.store.latest("digest", subject="2026-11-20") is not None
+    assert any(s.startswith("[digest]") for s in rt.notifier.sent)
+    assert rt.maybe_emit_digest() is None  # same process, same date
+    restarted = friday_runtime(env)
+    assert restarted.maybe_emit_digest() is None  # durable across restarts
+
+
+def test_digest_waits_for_the_close_and_the_configured_weekday(env):
+    rt = friday_runtime(env)
+    assert rt.maybe_emit_digest() is None  # Monday
+    env.clock.advance(days=4, hours=5)  # Fri 15:00 ET — before the close
+    assert rt.maybe_emit_digest() is None
+    assert not (env.tmp_path / "digests").exists()
+
+
+# -- S17: exits never trapped with every agent disabled (§14/§17.1) -------------
+
+
+def test_exits_never_trapped_with_all_agents_disabled(env):
+    from moomoo_bot.interpret import UnconfiguredTransport
+    client = QcaClient(UnconfiguredTransport(), BudgetLedger(env.config, now=env.clock))
+    rt = make_runtime(env, client=client)
+    rt.start()
+
+    seeds = 0
+
+    def seed(ticker, qty):
+        nonlocal seeds
+        seeds += 1
+        env.fake.submit_order(OrderRequest(ticker=ticker, side="buy", quantity=qty,
+                                           order_type="market",
+                                           client_order_id=f"seed-{ticker}-{seeds}"))
+        rt.portfolio.refresh()
+
+    # hard news event => confirmed close, no agent anywhere in the path
+    seed("NVDA", 100)
+    rt.risk.observe("NVDA", "news_severity", "cluster:fraud", 0.95, [])
+    rt.risk.observe("NVDA", "news_severity", "cluster:halt", 0.95, [])
+    rt.portfolio.refresh()
+    results = rt.risk.evaluate()
+    assert any(r["ticker"] == "NVDA" and r["action"] == "close" for r in results)
+    sells = [o for o in env.store.query(type="order", limit=100)
+             if o.payload["side"] == "sell" and o.payload["ticker"] == "NVDA"]
+    assert sells and sells[0].payload["quantity"] == 100.0
+
+    # operator flatten exits without agents
+    seed("AMD", 50)
+    rt.controls.flatten()
+    rt.portfolio.refresh()
+    assert not any(p.ticker == "AMD" and p.quantity > 0
+                   for p in rt.portfolio.snapshot().positions)
+
+    # kill exits everything and blocks entries, but a risk exit still drains
+    seed("SPY", 40)
+    rt.controls.kill()
+    rt.portfolio.refresh()
+    assert not any(p.quantity > 0 for p in rt.portfolio.snapshot().positions)
+    entry = approved(env, "NVDA", action="buy", target=0.05)
+    rt.execution.queue_decision(entry, priority="entry")
+    assert rt.execution.drain() == ["paused"]
+    assert current_state(env.store, entry) == "abandoned"
+    seed("NVDA", 10)
+    rt.execution.author_exit("NVDA", 10, priority="risk", reason="agents disabled")
+    assert rt.execution.drain() == ["filled"]
+
+
+# -- S17: operator commands over Telegram (§13) ----------------------------------
+
+
+class StubTelegram:
+    def __init__(self):
+        self.pending: list[tuple[str, str]] = []
+        self.drained = False
+
+    def drain(self):
+        self.drained = True
+        self.pending = []
+
+    def poll_commands(self):
+        out, self.pending = self.pending, []
+        return out
+
+
+def test_operator_commands_drive_controls_through_telegram(env):
+    stub = StubTelegram()
+    stub.pending = [("kill", "")]  # queued while offline — must be discarded
+    rt = make_runtime(env, telegram=stub)
+    rt.start()
+    assert rt.tick()["operator_commands"] == []
+    assert stub.drained and not rt.control_state.killed
+
+    env.fake.submit_order(OrderRequest(ticker="NVDA", side="buy", quantity=50,
+                                       order_type="market", client_order_id="tg-seed"))
+    rt.portfolio.refresh()
+    stub.pending = [("pause", "")]
+    assert rt.tick()["operator_commands"] == ["pause"]
+    assert rt.control_state.paused and not rt.control_state.killed
+
+    stub.pending = [("flatten", "")]
+    assert rt.tick()["operator_commands"] == ["flatten"]
+    assert not any(p.quantity > 0 for p in rt.portfolio.snapshot().positions)
+
+    stub.pending = [("kill", ""), ("resume", "")]
+    assert rt.tick()["operator_commands"] == ["kill", "resume"]
+    assert not rt.control_state.killed and not rt.control_state.paused
+
+    stub.pending = [("pause", "bogus"), ("wat", "")]
+    assert rt.tick()["operator_commands"] == []
+    assert not rt.control_state.paused
+    assert any("usage: /pause" in s for s in rt.notifier.sent)
+    assert any("unknown command /wat" in s for s in rt.notifier.sent)
+
+
+def test_operator_kill_works_while_the_gateway_is_down(env):
+    stub = StubTelegram()
+    rt = make_runtime(env, telegram=stub)
+    rt.start()
+    rt.tick()  # prime
+    outage(env.fake)
+    env.clock.advance(minutes=15)
+    stub.pending = [("kill", "")]
+    report = rt.tick()
+    assert report["operator_commands"] == ["kill"]
+    assert rt.control_state.killed
+    assert report["state_fresh"] is False  # broker unreachable, command still landed
