@@ -1,0 +1,237 @@
+"""Telegram notifications + operator controls + liveness (PRD §13/§15, plan S14).
+
+Operator surface only — no decision logic. Control state (paused/killed) is
+read by S9 dequeue and the S11 order gate; risk-reducing exits bypass pause
+(§9.4). pause never silently implies liquidation: only an explicit flatten
+variant exits positions. Times are shown as ET with a suffix + operator local
+time (§15), never a bare clock time.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from datetime import datetime
+from typing import Any
+
+from .calendar import MarketCalendar
+from .clock import format_dual, now_utc
+from .config import ConfigSnapshot
+from .portfolio import PortfolioState
+from .store.decision_log import append_transition, current_state
+from .store.store import EvidenceStore
+
+log = logging.getLogger(__name__)
+
+# decision states that are still pending (no order at the broker yet)
+_PENDING_STATES = frozenset({"proposed", "criticized", "revised", "validated",
+                             "risk_checked", "approved"})
+
+
+class ControlState:
+    """Shared pause/kill posture read by S9 (cycles) and S11 (entries)."""
+
+    def __init__(self) -> None:
+        self.paused = False
+        self.killed = False
+
+    def entries_blocked(self) -> bool:
+        return self.paused or self.killed
+
+    def cycles_blocked(self) -> bool:
+        return self.killed  # pause stops entries, not research cycles (§13)
+
+
+class TelegramNotifier:
+    """Injectable send transport; default unconfigured (logs only). Credentials
+    live in secrets.yaml and are read by the live transport, never here."""
+
+    def __init__(self, config: ConfigSnapshot, *,
+                 send: Callable[[str], None] | None = None,
+                 now: Callable[[], datetime] = now_utc):
+        self._enabled = bool(config.get("notifications.telegram_enabled", False))
+        self._tz = config.get("notifications.operator_timezone", "Asia/Singapore")
+        self._send = send
+        self._now = now
+        self.sent: list[str] = []
+
+    def notify(self, message: str, kind: str = "info") -> str:
+        try:
+            text = f"[{kind}] {format_dual(self._now(), self._tz)} — {message}"
+        except Exception as exc:  # a bad operator_timezone must never raise post-mutation
+            log.error("notification timestamp failed: %s", exc)
+            text = f"[{kind}] {message}"
+        self.sent.append(text)
+        if self._enabled and self._send is not None:
+            try:
+                self._send(text)
+            except Exception as exc:  # a failed notification never traps trading
+                log.error("telegram send failed: %s", exc)
+        else:
+            log.info(text)
+        return text
+
+
+class OperatorControls:
+    def __init__(self, store: EvidenceStore, config: ConfigSnapshot,
+                 portfolio: PortfolioState, execution: Any, validator: Any,
+                 calendar: MarketCalendar, *,
+                 control_state: ControlState | None = None,
+                 trigger_engine: Any = None,
+                 notifier: TelegramNotifier | None = None,
+                 now: Callable[[], datetime] = now_utc):
+        self._store = store
+        self._config = config
+        self._portfolio = portfolio
+        self._execution = execution
+        self._validator = validator
+        self._calendar = calendar
+        self.control_state = control_state or ControlState()
+        self._triggers = trigger_engine
+        self._notifier = notifier or TelegramNotifier(config, now=now)
+        self._now = now
+        self._liveness_minutes = float(config.get("notifications.liveness_alert_minutes", 60))
+        self._last_activity = now()
+        self._liveness_alerted = False
+        self._session_date = calendar.trading_session_date(self._now())
+        # wire the shared control state into the queue and the order gate, and
+        # record cycle/execution activity so a healthy session never false-alerts
+        if trigger_engine is not None:
+            trigger_engine.control_state = self.control_state
+            trigger_engine.on_activity = self.record_activity
+        execution.control_state = self.control_state
+        execution.on_activity = self.record_activity
+
+    # -- commands (§13) -------------------------------------------------------------
+
+    def pause(self, variant: str = "stop_entries", *, operator: str = "operator") -> dict[str, Any]:
+        if variant not in ("stop_entries", "cancel_orders", "flatten"):
+            raise ValueError(f"unknown pause variant {variant!r}")
+        self.control_state.paused = True
+        result: dict[str, Any] = {"variant": variant, "cancelled_orders": 0, "exited": []}
+        if variant == "cancel_orders":
+            # entries only: risk-reducing exits are never blocked by pause (§9.4)
+            result["cancelled_orders"] = self._execution.cancel_open_orders(
+                "operator pause: cancel orders", entries_only=True)
+        elif variant == "flatten":
+            result["cancelled_orders"] = self._execution.cancel_open_orders(
+                "operator pause: flatten", entries_only=True)
+            result["exited"] = self._exit_all("flatten", "operator pause: flatten")
+        # stop_entries never liquidates — pausing is not a silent flatten (§13)
+        self._notifier.notify(f"paused ({variant}) by {operator}", "control")
+        self.record_activity()
+        return result
+
+    def resume(self, *, operator: str = "operator") -> None:
+        self.control_state.paused = False
+        self.control_state.killed = False
+        self._validator.resume_kill_switch(operator)
+        self._notifier.notify(f"resumed by {operator}", "control")
+        self.record_activity()
+
+    def flatten(self, *, operator: str = "operator") -> dict[str, Any]:
+        return self._preempt("flatten", operator)
+
+    def kill(self, *, operator: str = "operator") -> dict[str, Any]:
+        self.control_state.killed = True
+        return self._preempt("kill", operator)
+
+    def _preempt(self, priority: str, operator: str) -> dict[str, Any]:
+        cancelled = (self._triggers.cancel_queued() if self._triggers is not None
+                     else {"cycles": [], "buffered": 0})
+        cancelled_cycles = cancelled["cycles"]
+        # live entry orders still resting at the broker would re-create a position
+        cancelled_orders = self._execution.cancel_open_orders(
+            f"operator {priority}", entries_only=True)
+        dropped = self._execution.cancel_pending_entries()
+        abandoned = self._abandon_pending(f"operator {priority}")
+        exited = self._exit_all(priority, f"operator {priority}")
+        self._notifier.notify(
+            f"{priority} by {operator}: {len(cancelled_cycles)} cycles cancelled, "
+            f"{cancelled['buffered']} buffered triggers dropped, "
+            f"{cancelled_orders} entry orders cancelled, "
+            f"{len(abandoned)} decisions abandoned, {len(dropped)} entries dropped, "
+            f"{len(exited)} positions exited", "control")
+        self.record_activity()
+        return {"cancelled_cycles": cancelled_cycles, "buffered_dropped": cancelled["buffered"],
+                "cancelled_orders": cancelled_orders, "abandoned": abandoned,
+                "dropped_entries": len(dropped), "exited": exited}
+
+    def _abandon_pending(self, reason: str) -> list[str]:
+        abandoned = []
+        for rec in self._store.query(type="decision", limit=10000):
+            state = current_state(self._store, rec.id)
+            if state not in _PENDING_STATES:
+                continue
+            # never abandon an exit that already owns a live/queued order (§9.4):
+            # approving-then-abandoning it would poison the MOO queue
+            if self._execution.has_open_order(rec.id):
+                continue
+            append_transition(self._store, rec.id, "abandoned", actor="operator",
+                              reason=reason, recorded_at=self._now())
+            abandoned.append(rec.id)
+        return abandoned
+
+    def _exit_all(self, priority: str, reason: str) -> list[str]:
+        # fills since the last refresh are invisible in a cached snapshot (§13)
+        self._portfolio.refresh()
+        snap = self._portfolio.snapshot()
+        if snap is None:
+            self._notifier.notify(
+                f"{priority}: no portfolio snapshot — positions could not be "
+                "enumerated; flatten/exit NOT completed", "alert")
+            return []
+        exited = []
+        skipped = []
+        for pos in snap.positions:
+            if pos.quantity <= 0:
+                continue
+            if self._execution.has_pending_exit(pos.ticker):
+                if self._execution.pending_exit_is_fragile(pos.ticker):
+                    # a policy-cancelable sell could leave the position open;
+                    # cancel it and re-author a preempting flatten exit (§13)
+                    self._execution.cancel_ticker_exits(pos.ticker, reason)
+                else:
+                    skipped.append(pos.ticker)  # a reliable exit already owns this
+                    continue
+            exited.append(self._execution.author_exit(pos.ticker, pos.quantity,
+                                                      priority=priority, reason=reason,
+                                                      producer="operator"))
+        self._execution.drain()
+        outcomes = [did for did in exited
+                    if current_state(self._store, did) not in ("rejected", "abandoned",
+                                                               "expired")]
+        failed = len(exited) - len(outcomes)
+        if failed:
+            self._notifier.notify(
+                f"{priority}: {failed} exit order(s) were rejected/abandoned by the "
+                "broker, not counted as exited", "alert")
+        if skipped:
+            self._notifier.notify(
+                f"{priority}: {len(skipped)} position(s) already have a reliable exit "
+                f"in flight ({', '.join(skipped)}) — not re-exited", "alert")
+        return outcomes
+
+    # -- liveness (§13) -------------------------------------------------------------
+
+    def record_activity(self) -> None:
+        self._last_activity = self._now()
+        self._liveness_alerted = False
+
+    def check_liveness(self) -> bool:
+        now = self._now()
+        session_date = self._calendar.trading_session_date(now)
+        if session_date != self._session_date:
+            # a new session gets its own heartbeat and a fresh idle grace (§13)
+            self._session_date = session_date
+            self._last_activity = now
+            self._liveness_alerted = False
+        if not self._calendar.is_regular_session(now):
+            return False  # heartbeat only alerts during a session
+        idle_minutes = (now - self._last_activity).total_seconds() / 60.0
+        if idle_minutes >= self._liveness_minutes and not self._liveness_alerted:
+            self._liveness_alerted = True
+            self._notifier.notify(
+                f"liveness: no cycle/ping/risk evaluation for {idle_minutes:.0f} min", "alert")
+            return True
+        return False

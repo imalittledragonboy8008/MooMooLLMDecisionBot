@@ -1,0 +1,558 @@
+"""S12 tests: full cycle with stub agents, critic-revision-once, budget
+transitions, decision reconstruction from config snapshot, thesis lifecycle (§7/§8/§11/§12)."""
+
+from datetime import datetime, timedelta
+
+import pytest
+
+from moomoo_bot.broker.fake import FakeBroker
+from moomoo_bot.broker.rate_limit import RateLimiter
+from moomoo_bot.broker.session import BrokerSession
+from moomoo_bot.broker.types import OrderRequest
+from moomoo_bot.calendar import MarketCalendar
+from moomoo_bot.clock import ET
+from moomoo_bot.config import ConfigSnapshot
+from moomoo_bot.execution import ExecutionEngine, PRIORITY_RANK
+from moomoo_bot.interpret import AgentError, BudgetLedger, QcaClient
+from moomoo_bot.orchestrator import Orchestrator
+from moomoo_bot.portfolio import PortfolioState
+from moomoo_bot.store.decision_log import append_transition, current_state
+from moomoo_bot.store.schemas import TERMINAL_DECISION_STATES, SchemaError
+from moomoo_bot.store.store import EvidenceStore
+from moomoo_bot.triggers import CycleInput, TriggerEngine
+from moomoo_bot.validation import ProposalValidator
+
+
+class Clock:
+    def __init__(self, start):
+        self.t = start
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, seconds):
+        self.t += timedelta(seconds=seconds)
+
+
+def make_config(**over):
+    values = {
+        "universe": {"tickers": ["NVDA", "AMD", "GOOGL", "MU", "TSLA"]},
+        "risk": {"max_position_pct": 0.25, "max_factor_pct": 0.40, "factor_groups": {},
+                 "min_trade_notional": 50, "daily_loss_stop_pct": 0.03, "max_drawdown_pct": 0.10,
+                 "half_life_hours": {"news": 6, "structural": 24}, "risk_single_cap": 0.6},
+        "state": {"state_stale_seconds": 60},
+        "trading": {"fractional_shares": "auto"},
+        "market": {"allow_extended_hours": False},
+        "budgets": {"daily_token_budget": 2000000, "monthly_token_budget": 30000000,
+                    "per_cycle_token_budget": 150000, "governor_demote_fraction": 0.8,
+                    "agent_retries": 2, "schema_repairs": 1, "critic_revisions": 1,
+                    "agent_timeout_seconds": 180},
+        "agents": {"technical_view": {"enabled": False}, "critic": {"scope": "exposure_changing"}},
+        "reviews": {"schedule_et": ["08:00", "12:30", "15:30"]},
+        "execution": {"decision_ttl_seconds": 1800, "overnight_ttl_grace_seconds": 300,
+                      "max_adverse_move_pct": 0.015, "order_timeout_seconds": 300,
+                      "partial_fill_policy": "cancel_remainder", "partial_fill_grace_seconds": 60},
+    }
+    for dotted, val in over.items():
+        node = values
+        parts = dotted.split(".")
+        for p in parts[:-1]:
+            node = node.setdefault(p, {})
+        node[parts[-1]] = val
+    return ConfigSnapshot(values)
+
+
+def proposal(iid, action="buy", target=0.10, **over):
+    return {"action": action, "ticker": "NVDA", "target_weight": target,
+            "thesis": "datacenter demand strong", "thesis_evidence_ids": [iid],
+            "invalidation": "demand collapses", "horizon": "weeks", "confidence": 0.7,
+            "cited_evidence_ids": [iid], "reference_price": 100.0, **over}
+
+
+class CycleTransport:
+    def __init__(self, prop, revised=None, critic=None, fail_role=None, fail_task=None,
+                 repair=None):
+        self.calls = []
+        self.prop = prop
+        self.revised = revised
+        self.critic = critic if critic is not None else {"summary": "check demand", "missing_evidence_queries": []}
+        self.fail_role = fail_role
+        self.fail_task = fail_task
+        self.repair = repair
+
+    def dispatch(self, role, task, context, timeout):
+        self.calls.append((role, task))
+        if self.fail_role == role or self.fail_task == task:
+            raise AgentError(f"{task} unavailable")
+        if task == "analyze":
+            return {"view": "ok"}, 50
+        if task == "propose":
+            return self.prop, 100
+        if task == "critique":
+            return self.critic, 80
+        if task == "revise":
+            return (self.revised if self.revised is not None else self.prop), 100
+        if task == "repair":
+            return (self.repair if self.repair is not None else self.prop), 100
+        return {}, 10
+
+
+def seed_evidence(store, clock):
+    sid = store.append("feed_item", {"source": "news", "tickers": ["NVDA"],
+                                     "title": "NVDA earnings", "text": "NVDA beat revenue estimates.",
+                                     "normalized": "NVDA beat revenue estimates.",
+                                     "event_type": "earnings", "is_official": False},
+                       producer="test", subject="k1", recorded_at=clock() - timedelta(seconds=60))
+    iid = store.append("interpretation", {"ticker": "NVDA", "relevant": True, "sentiment": "bullish",
+                                          "category": "earnings", "thesis_impact": "supports",
+                                          "importance": 0.8, "supporting_evidence": [], "uncertainty": 0.2,
+                                          "abstain": False, "reasoning_summary": "strong",
+                                          "source_item_id": sid, "source": "news", "token_usage": 100},
+                       producer="test", subject=sid, recorded_at=clock() - timedelta(seconds=30))
+    return sid, iid
+
+
+PRICES = {"NVDA": 100.0, "AMD": 120.0, "GOOGL": 170.0, "MU": 90.0, "TSLA": 240.0}
+
+
+def seed_position(e, ticker="NVDA", qty=5.0):
+    e["fake"].submit_order(OrderRequest(ticker=ticker, side="buy", quantity=qty,
+                                        order_type="market", client_order_id=f"seed-{ticker}"))
+    e["portfolio"].refresh()
+
+
+@pytest.fixture
+def env():
+    store = EvidenceStore()
+    clock = Clock(datetime(2026, 11, 16, 10, 0, tzinfo=ET))
+    config = make_config()
+    fake = FakeBroker(cash=100000.0)
+    session = BrokerSession(fake, rate_limiter=RateLimiter({"order": (1000, 30.0),
+                                                           "quote": (1000, 30.0)}),
+                            backoff_seconds=[0], sleep=lambda s: None)
+    session.connect()
+    portfolio = PortfolioState(session, store, tickers=config.get("universe.tickers"),
+                               stale_seconds=60, now=clock)
+    portfolio.refresh()
+    validator = ProposalValidator(store, config, portfolio, MarketCalendar(), now=clock)
+    alerts = []
+    engine = ExecutionEngine(store, session, portfolio, validator, MarketCalendar(),
+                             config, now=clock, alert=alerts.append)
+    engine.recover()
+    triggers = TriggerEngine(store, config, MarketCalendar(), now=clock)
+    sid, iid = seed_evidence(store, clock)
+    ledger = BudgetLedger(config, now=clock)
+    transport = CycleTransport(proposal(iid))
+    client = QcaClient(transport, ledger)
+    orch = Orchestrator(store, config, client, portfolio, validator, engine, MarketCalendar(),
+                        trigger_engine=triggers, now=clock, alert=alerts.append)
+    cycle = CycleInput(cycle_id="c1", ticker="NVDA", lane="fast",
+                       interpretation_ids=[iid], source_item_ids=[sid],
+                       triggers=[{"kind": "interpretation", "priority": 0.8}])
+    yield dict(store=store, clock=clock, config=config, fake=fake, portfolio=portfolio,
+               engine=engine, triggers=triggers, orch=orch, client=client, transport=transport,
+               ledger=ledger, cycle=cycle, sid=sid, iid=iid, alerts=alerts, validator=validator)
+    store.close()
+
+
+def test_full_cycle_to_approved_and_filled(env):
+    e = env
+    e["orch"].run(e["cycle"])
+    e["engine"].drain()
+    decisions = e["store"].query(type="decision", limit=100)
+    assert len(decisions) == 1
+    did = decisions[0].id
+    assert current_state(e["store"], did) == "filled"
+    assert e["store"].latest("proposal", subject=did) is not None
+    assert e["fake"].submit_count == 1
+    # critic ran (exposure-changing) → criticized + revised transitions present
+    states = [t.payload["to_state"] for t in e["store"].query(type="decision_transition", subject=did, limit=100)]
+    assert "criticized" in states and "revised" in states and "approved" in states
+    # thesis recorded
+    assert e["store"].latest("thesis", subject="NVDA") is not None
+
+
+def test_config_snapshot_embedded(env):
+    e = env
+    e["orch"].run(e["cycle"])
+    did = e["store"].query(type="decision", limit=1)[0].id
+    snap = e["store"].get(did).payload["config_snapshot"]
+    assert snap["hash"] == e["config"].hash
+    assert snap["values"]["risk"]["max_position_pct"] == 0.25
+
+
+def test_critic_revision_once_enforced(env):
+    e = env
+    e["orch"].run(e["cycle"])
+    did = e["store"].query(type="decision", limit=1)[0].id
+    # a second critic pass is an illegal transition (budget enforced by the store)
+    with pytest.raises(SchemaError):
+        append_transition(e["store"], did, "criticized", actor="critic", reason="again")
+
+
+def test_hold_terminates_abandoned(env):
+    e = env
+    e["transport"].prop = proposal(e["iid"], action="hold", target=0.0)
+    e["orch"].run(e["cycle"])
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert current_state(e["store"], did) == "abandoned"
+    assert e["fake"].submit_count == 0
+
+
+def test_research_agent_failure_abstains(env):
+    e = env
+    e["transport"].fail_role = "research_decision"
+    e["orch"].run(e["cycle"])
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert current_state(e["store"], did) == "abandoned"
+    assert e["fake"].submit_count == 0
+
+
+def test_invalid_proposal_one_repair_then_abstain(env):
+    e = env
+    bad = proposal(e["iid"], target=0.99)  # exceeds max_position_pct → schema invalid
+    e["transport"].prop = bad
+    e["transport"].repair = bad  # repair still invalid → abstain
+    e["orch"].run(e["cycle"])
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert current_state(e["store"], did) == "abandoned"
+    assert ("research_decision", "repair") in e["transport"].calls
+    assert e["fake"].submit_count == 0
+
+
+def test_budget_exhausted_no_new_cycle(env):
+    e = env
+    e["ledger"].debit(2000000)  # 100% of daily budget
+    e["orch"].run(e["cycle"])
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert current_state(e["store"], did) == "abandoned"
+    assert e["fake"].submit_count == 0
+    assert ("research_decision", "propose") not in e["transport"].calls
+
+
+def test_governor_demotes_at_80_percent(env):
+    e = env
+    e["ledger"].debit(int(2000000 * 0.8))
+    gov = e["orch"].governor()
+    assert gov["demote"] and gov["critic_large_only"] and gov["fanout_cap"] == 1
+    assert gov["allow_new"]  # 80% still allows cycles
+    # small proposal (target 0.10 < half max 0.125) skips critic under demotion
+    e["orch"].run(e["cycle"])
+    assert e["triggers"].demote_fast_lane is True
+    assert ("critic", "critique") not in e["transport"].calls
+
+
+def test_contradicting_interpretation_invalidates_thesis(env):
+    e = env
+    # establish an active thesis first
+    e["orch"].run(e["cycle"])
+    assert e["store"].latest("thesis", subject="NVDA").payload["status"] == "active"
+    # a new contradicting interpretation arrives in a later cycle
+    cid = e["store"].append("interpretation", {"ticker": "NVDA", "relevant": True,
+                                               "sentiment": "bearish", "category": "earnings",
+                                               "thesis_impact": "contradicts", "importance": 0.9,
+                                               "supporting_evidence": [], "uncertainty": 0.1,
+                                               "abstain": False, "reasoning_summary": "demand fading",
+                                               "source_item_id": e["sid"], "source": "news"},
+                            producer="test", subject=e["sid"], recorded_at=e["clock"]())
+    cycle2 = CycleInput(cycle_id="c2", ticker="NVDA", lane="fast",
+                        interpretation_ids=[cid], source_item_ids=[e["sid"]], triggers=[])
+    e["transport"].prop = proposal(cid, action="hold", target=0.0)
+    e["orch"].run(cycle2)
+    assert e["store"].latest("thesis", subject="NVDA").payload["status"] == "invalidated"
+
+
+def test_scheduled_reviews_enqueue_cycles(env):
+    e = env
+    seed_position(e)  # reviews re-check open positions (§11)
+    e["clock"].t = datetime(2026, 11, 16, 12, 30, tzinfo=ET)  # midday review due
+    due = e["orch"].scheduled_reviews_due()
+    assert any(d["schedule_et"].startswith("2026-11-16T12:30") for d in due)
+    queued = e["triggers"].dequeue()
+    assert queued is not None
+    assert queued.ticker == "NVDA"
+    assert queued.triggers[0]["kind"] == "scheduled_review"
+    assert "resolved_utc" in queued.triggers[0]
+    # same schedule does not fire twice the same day
+    assert e["orch"].scheduled_reviews_due() == [] or all(
+        not d["schedule_et"].startswith("2026-11-16T12:30") for d in e["orch"].scheduled_reviews_due())
+
+
+def test_scheduled_reviews_skip_non_trading_days(env):
+    e = env
+    seed_position(e)
+    e["clock"].t = datetime(2026, 11, 14, 12, 30, tzinfo=ET)  # Saturday
+    assert e["orch"].scheduled_reviews_due() == []
+    e["clock"].t = datetime(2026, 11, 26, 12, 30, tzinfo=ET)  # Thanksgiving
+    assert e["orch"].scheduled_reviews_due() == []
+    assert e["triggers"].dequeue() is None
+
+
+def test_scheduled_reviews_no_positions_no_cycles(env):
+    e = env
+    e["clock"].t = datetime(2026, 11, 16, 12, 30, tzinfo=ET)
+    assert e["orch"].scheduled_reviews_due() == []
+    assert e["triggers"].dequeue() is None
+
+
+def test_scheduled_review_dedup_survives_restart(env):
+    e = env
+    seed_position(e)
+    e["clock"].t = datetime(2026, 11, 16, 12, 31, tzinfo=ET)
+    assert e["orch"].scheduled_reviews_due()  # 08:00 + 12:30 both due
+    cycle = e["triggers"].dequeue()
+    assert cycle is not None
+    e["orch"].run(cycle)  # decision records the scheduled_review trigger
+    restarted = Orchestrator(e["store"], e["config"], e["client"], e["portfolio"],
+                             e["validator"], e["engine"], MarketCalendar(),
+                             trigger_engine=e["triggers"], now=e["clock"],
+                             alert=e["alerts"].append)
+    # fired-at state comes from the decision log, not just process memory
+    assert restarted.scheduled_reviews_due() == []
+    assert e["triggers"].dequeue() is None
+
+
+def test_revision_failure_abandons_from_criticized(env):
+    e = env
+    e["transport"].fail_task = "revise"
+    e["orch"].run(e["cycle"])
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert current_state(e["store"], did) == "abandoned"
+    states = [t.payload["to_state"] for t in e["store"].query(
+        type="decision_transition", subject=did, limit=100)]
+    assert "criticized" in states and "validated" not in states
+    assert any("revision failed" in a for a in e["alerts"])
+    assert e["fake"].submit_count == 0
+
+
+@pytest.mark.parametrize("bad", [None, ["not", "an", "object"], "just text"])
+def test_non_dict_proposal_never_crashes(env, bad):
+    e = env
+    e["transport"].prop = bad
+    e["transport"].repair = bad
+    e["orch"].run(e["cycle"])
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert current_state(e["store"], did) == "abandoned"
+    assert ("research_decision", "repair") in e["transport"].calls
+    assert e["fake"].submit_count == 0
+
+
+def test_non_dict_proposal_repaired_to_good(env):
+    e = env
+    e["transport"].prop = None
+    e["transport"].repair = proposal(e["iid"])
+    e["orch"].run(e["cycle"])
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert current_state(e["store"], did) == "approved"
+    assert e["store"].latest("proposal", subject=did).payload["ticker"] == "NVDA"
+
+
+def test_critic_non_dict_skipped(env):
+    e = env
+    e["transport"].critic = ["findings", "as", "a", "list"]
+    e["orch"].run(e["cycle"])
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert current_state(e["store"], did) == "approved"
+    states = [t.payload["to_state"] for t in e["store"].query(
+        type="decision_transition", subject=did, limit=100)]
+    assert "criticized" not in states
+
+
+def test_run_clears_running_cycle(env):
+    e = env
+    e["triggers"].request_cycle("NVDA", {"kind": "interpretation", "priority": 0.8})
+    cycle = e["triggers"].dequeue()
+    assert cycle is not None
+    e["transport"].fail_role = "research_decision"  # failure must clear too
+    e["orch"].run(cycle)
+    assert e["triggers"]._running == {}
+    e["triggers"].request_cycle("NVDA", {"kind": "interpretation"})
+    assert e["triggers"].dequeue() is not None
+
+
+def test_ticker_mismatch_repairable_then_abandon(env):
+    e = env
+    wrong = proposal(e["iid"], ticker="AMD")  # NVDA cycle, AMD proposal
+    e["transport"].prop = wrong
+    e["transport"].repair = wrong  # repair keeps the wrong ticker
+    e["orch"].run(e["cycle"])
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert current_state(e["store"], did) == "abandoned"
+    assert ("research_decision", "repair") in e["transport"].calls
+    assert e["fake"].submit_count == 0
+
+
+def test_ticker_mismatch_repaired_to_cycle_ticker(env):
+    e = env
+    e["transport"].prop = proposal(e["iid"], ticker="AMD")
+    e["transport"].repair = proposal(e["iid"])  # repaired to the cycle ticker
+    e["orch"].run(e["cycle"])
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert current_state(e["store"], did) == "approved"
+    assert e["store"].latest("proposal", subject=did).payload["ticker"] == "NVDA"
+
+
+def test_citation_failure_gets_one_repair(env):
+    e = env
+    bad = proposal(e["iid"])
+    bad["cited_evidence_ids"] = ["no-such-id"]
+    bad["thesis_evidence_ids"] = ["also-missing"]
+    e["transport"].prop = bad
+    e["transport"].repair = proposal(e["iid"])  # re-cite from the given evidence
+    e["orch"].run(e["cycle"])
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert current_state(e["store"], did) == "approved"
+    repairs = [c for c in e["transport"].calls if c == ("research_decision", "repair")]
+    assert len(repairs) == 1  # still exactly one repair attempt
+
+
+def test_critic_scope_large_counts_big_sell(env):
+    e = env
+    e["orch"] = Orchestrator(e["store"], make_config(**{"agents.critic.scope": "large"}),
+                             e["client"], e["portfolio"], e["validator"], e["engine"],
+                             MarketCalendar(), trigger_engine=e["triggers"],
+                             now=e["clock"], alert=e["alerts"].append)
+    seed_position(e, "NVDA", 200.0)  # 20% position; max position 25% -> half is 12.5%
+    e["transport"].prop = proposal(e["iid"], action="sell", target=0.0)
+    e["transport"].revised = proposal(e["iid"], action="sell", target=0.0)
+    e["orch"].run(e["cycle"])
+    did = e["store"].query(type="decision", limit=1)[0].id
+    states = [t.payload["to_state"] for t in e["store"].query(
+        type="decision_transition", subject=did, limit=100)]
+    assert "criticized" in states  # 20% de-risking change is large
+    # a small change stays below "large" and skips the critic
+    e["transport"].calls.clear()
+    e["transport"].prop = proposal(e["iid"], target=0.22)
+    e["transport"].revised = None
+    e["orch"].run(e["cycle"])
+    assert ("critic", "critique") not in e["transport"].calls
+
+
+def test_inflight_config_pinned(env):
+    e = env
+    config_a = make_config(**{"agents.technical_view.enabled": True})
+    config_b = make_config()  # technical_view disabled
+
+    class FlippingConfig:
+        def __init__(self):
+            self.calls = 0
+
+        def current(self):
+            self.calls += 1
+            return config_a if self.calls == 1 else config_b
+
+    flipping = FlippingConfig()
+    orch = Orchestrator(e["store"], flipping, e["client"], e["portfolio"], e["validator"],
+                        e["engine"], MarketCalendar(), trigger_engine=e["triggers"],
+                        now=e["clock"], alert=e["alerts"].append)
+    orch.run(e["cycle"])
+    assert flipping.calls == 1  # one snapshot pins the whole cycle (§12)
+    assert ("technical_view", "analyze") in e["transport"].calls
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert e["store"].get(did).payload["config_snapshot"]["hash"] == config_a.hash
+
+
+def test_agent_outputs_and_rejected_proposal_persisted(env):
+    e = env
+    e["orch"].run(e["cycle"])
+    outputs = [r.payload for r in e["store"].query(type="extraction", limit=200)
+               if r.payload.get("kind") == "agent_output"]
+    roles = {p["agent_role"] for p in outputs}
+    assert {"news_macro_analyst", "fundamental_analyst", "critic", "research_decision"} <= roles
+    critique = [p for p in outputs if p["task"] == "critique"]
+    assert critique and critique[0]["output"]["summary"] == "check demand"
+    assert all(p["latency_ms"] is not None for p in outputs)
+    # rejected proposal is still auditable
+    e["transport"].prop = proposal(e["iid"], target=0.99)
+    e["transport"].repair = None
+    e["orch"].run(e["cycle"])
+    did = e["store"].query(type="decision", limit=100)[0].id  # newest first
+    assert current_state(e["store"], did) == "abandoned"
+    assert e["store"].latest("proposal", subject=did) is not None
+
+
+def test_cycle_token_usage_recorded(env):
+    e = env
+    e["orch"].run(e["cycle"])
+    usage = [r.payload for r in e["store"].query(type="extraction", limit=200)
+             if r.payload.get("kind") == "agent_usage"]
+    assert len(usage) == 1
+    # analysts 50+50, propose 100, critic 80, revise 100
+    assert usage[0]["token_usage"] == 380
+    assert usage[0]["per_role"]["critic"] == 80
+    assert usage[0]["token_usage"] == e["ledger"].total_spent
+
+
+def test_per_cycle_budget_abandons(env):
+    e = env
+
+    class BigUsage(CycleTransport):
+        def dispatch(self, role, task, context, timeout):
+            result, _ = super().dispatch(role, task, context, timeout)
+            return result, 1_000_000  # one call blows the 150k cycle budget
+
+    big = BigUsage(proposal(e["iid"]))
+    e["client"] = QcaClient(big, e["ledger"])
+    e["transport"] = big
+    e["orch"] = Orchestrator(e["store"], e["config"], e["client"], e["portfolio"],
+                             e["validator"], e["engine"], MarketCalendar(),
+                             trigger_engine=e["triggers"], now=e["clock"],
+                             alert=e["alerts"].append)
+    e["orch"].run(e["cycle"])
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert current_state(e["store"], did) == "abandoned"
+    assert ("research_decision", "propose") not in e["transport"].calls
+    assert any("per-cycle token budget" in a for a in e["alerts"])
+    assert e["fake"].submit_count == 0
+
+
+def test_sell_queued_as_risk_priority(env):
+    e = env
+    seed_position(e, "NVDA", 10.0)
+    e["transport"].prop = proposal(e["iid"], action="sell", target=0.0)
+    e["transport"].revised = proposal(e["iid"], action="sell", target=0.0)
+    e["orch"].run(e["cycle"])
+    pending = e["engine"]._gate._pending
+    assert pending and pending[0][0] == PRIORITY_RANK["risk"]
+
+
+def test_terminal_decision_mid_cycle_aborts_cleanly(env):
+    e = env
+
+    class KillDuringPropose(CycleTransport):
+        def dispatch(self, role, task, context, timeout):
+            if task == "propose":
+                for rec in e["store"].query(type="decision"):
+                    if current_state(e["store"], rec.id) not in TERMINAL_DECISION_STATES:
+                        append_transition(e["store"], rec.id, "abandoned",
+                                          actor="operator", reason="operator kill")
+            return super().dispatch(role, task, context, timeout)
+
+    killer = KillDuringPropose(proposal(e["iid"]))
+    e["client"] = QcaClient(killer, e["ledger"])
+    e["transport"] = killer
+    e["orch"] = Orchestrator(e["store"], e["config"], e["client"], e["portfolio"],
+                             e["validator"], e["engine"], MarketCalendar(),
+                             trigger_engine=e["triggers"], now=e["clock"],
+                             alert=e["alerts"].append)
+    e["triggers"].request_cycle("NVDA", {"kind": "interpretation"})
+    cycle = e["triggers"].dequeue()
+    e["orch"].run(cycle)  # must not raise SchemaError out of run()
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert current_state(e["store"], did) == "abandoned"
+    assert e["fake"].submit_count == 0
+    assert e["triggers"]._running == {}
+
+
+def test_dst_gap_schedule_logged_and_alerted(env):
+    e = env
+    seed_position(e)
+    e["orch"]._calendar.is_trading_day = lambda d: True  # force the DST-gap path
+    e["config"] = make_config(**{"reviews.schedule_et": ["02:30"]})
+    e["orch"] = Orchestrator(e["store"], e["config"], e["client"], e["portfolio"],
+                             e["validator"], e["engine"], e["orch"]._calendar,
+                             trigger_engine=e["triggers"], now=e["clock"],
+                             alert=e["alerts"].append)
+    e["clock"].t = datetime(2027, 3, 14, 10, 0, tzinfo=ET)  # 02:30 does not exist
+    assert e["orch"].scheduled_reviews_due() == []
+    assert any("02:30" in a and "2027-03-14" in a for a in e["alerts"])
