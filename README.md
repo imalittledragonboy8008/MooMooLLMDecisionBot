@@ -93,6 +93,8 @@ config/secrets.yaml       credentials — never in agent context or config snaps
 src/moomoo_bot/
   clock.py                UTC storage / ET session logic (frozen interface, §15)
   config.py               hot reload, hash + effective snapshot, secrets separation
+  feeds.py                feed connectors: EDGAR filings, SEC/Fed/BLS + news RSS,
+                          Alpaca News API, optional X/Reddit; dedupe + health
   calendar.py             broker + local fallback calendar, conservative-closed,
                           daily-loss window from prior session close
   store/                  append-only bitemporal evidence store (§3)

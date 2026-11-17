@@ -124,6 +124,7 @@ priority:
     earnings_release: 0.95
     major_wire: 0.8
     news: 0.6
+    alpaca_news: 0.7
     macro_official: 0.9
     x: 0.3
     reddit: 0.25
@@ -204,13 +205,18 @@ feeds:
   earnings: true
   news: true
   macro: true
+  alpaca_news: true                   # Alpaca News API; keys in secrets.yaml (alpaca.*)
   x: false                            # optional; missing social data never blocks anything
   reddit: false
   poll_interval_seconds: 60
   sec_forms: [8-K, 10-K, 10-Q]
   news_urls: ["https://news.google.com/rss/search?q={ticker}%20stock&hl=en-US&gl=US&ceid=US:en"]
   earnings_urls: []                   # optional primary-source earnings RSS/Atom
-  macro_urls: ["https://www.federalreserve.gov/feeds/press_releases.xml"]
+  macro_urls:
+    - "https://www.federalreserve.gov/feeds/press_all.xml"
+    - "https://www.sec.gov/news/pressreleases.rss"
+    - "https://www.bls.gov/feed/cpi.rss"
+    - "https://www.bls.gov/feed/empsit.rss"
 
 reviews:
   schedule_et: ["08:00", "12:30", "15:30"]   # stored as ET + resolved UTC instant
@@ -385,13 +391,13 @@ measurement:
 
 agents:                               # IDs/versions are public metadata; credentials stay in secrets.yaml
   orchestrator: {model: default, prompt_version: v1}
-  news_macro_analyst: {agent_id: null, agent_version: 1, model: default, prompt_version: v1}
-  fundamental_analyst: {agent_id: null, agent_version: 1, model: default, prompt_version: v1}
-  technical_view: {enabled: false, agent_id: null, agent_version: 1, model: default, prompt_version: v1}
-  portfolio_manager: {agent_id: null, agent_version: 1, model: default, prompt_version: v1}
-  research_decision: {agent_id: null, agent_version: 1, model: default, prompt_version: v1}
-  critic: {scope: exposure_changing, agent_id: null, agent_version: 1, model: default, prompt_version: v1}
-  interpretation: {agent_id: null, agent_version: 1, model: default, prompt_version: v1}
+  news_macro_analyst: {agent_id: agent_00vsldx1cwqv4zbym35o, agent_version: 1, model: efficient, prompt_version: v1}
+  fundamental_analyst: {agent_id: agent_00vsldx9tjklcohzy3zp, agent_version: 1, model: efficient, prompt_version: v1}
+  technical_view: {enabled: false, agent_id: agent_00vsldy3ftypt232nu5i, agent_version: 1, model: efficient, prompt_version: v1}
+  portfolio_manager: {agent_id: agent_00vsldxgorfnkjk74txt, agent_version: 1, model: efficient, prompt_version: v1}
+  research_decision: {agent_id: agent_00vsldxoxx9moj8ofwnj, agent_version: 1, model: efficient, prompt_version: v1}
+  critic: {scope: exposure_changing, agent_id: agent_00vsldxwn4vlsuufza8t, agent_version: 1, model: efficient, prompt_version: v1}
+  interpretation: {agent_id: agent_00vsldwt8qpkw452s36i, agent_version: 1, model: efficient, prompt_version: v1}
 
 store:
   path: data/evidence.sqlite3

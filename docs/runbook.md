@@ -26,8 +26,9 @@ on `kill -9` — there is no stale lock to clean up.
 
 Secrets (`config/secrets.yaml`): `qoder_cloud.api_key` + `workspace_id` for the
 moomoo MCP proxy and QCA agents; `telegram.bot_token` + `chat_id` for
-notifications and commands. Secrets never enter agent context, config snapshots,
-or logs.
+notifications and commands; `alpaca.api_key_id` + `api_secret_key` for the
+Alpaca News feed (read-only market data; no Alpaca trading). Secrets never enter
+agent context, config snapshots, or logs.
 
 ## Stop
 
