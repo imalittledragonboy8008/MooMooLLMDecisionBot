@@ -599,3 +599,30 @@ def test_component_payload_is_json_native(st):
     rid = st.append("leaderboard_snapshot", out.as_dict(), producer="test",
                     effective_at=NOW, subject=T)
     assert json.loads(json.dumps(st.get(rid).payload)) == out.as_dict()
+
+
+def test_relevance_floor_default_keeps_legacy_any_nonzero(st):
+    add_news(st, "NVDA datacenter GPU demand", relevant=0.01)
+    out = velocity(st).for_ticker(T)
+    assert len(out.catalysts) == 1  # legacy truthiness: any non-zero relevance counted
+
+
+def test_zero_and_legacy_false_relevance_are_excluded(st):
+    add_news(st, "NVDA zero relevance", relevant=0.0)
+    add_news(st, "NVDA legacy false", relevant=False, seq=1)
+    assert velocity(st).for_ticker(T).catalysts == []
+
+
+def test_configured_relevance_floor_filters_weak_readings(st):
+    cfg = config_with(leaderboard__news__min_relevance=0.3)
+    add_news(st, "NVDA faint whisper", relevant=0.2)
+    add_news(st, "NVDA record datacenter revenue", relevant=0.9, seq=1)
+    out = velocity(st, cfg).for_ticker(T)
+    assert len(out.catalysts) == 1
+    assert out.catalysts[0]["title"] == "NVDA record datacenter revenue"
+
+
+def test_legacy_boolean_true_clears_a_configured_floor(st):
+    cfg = config_with(leaderboard__news__min_relevance=0.3)
+    add_news(st, "NVDA legacy true reading", relevant=True)
+    assert len(velocity(st, cfg).for_ticker(T).catalysts) == 1  # true reads as 1.0

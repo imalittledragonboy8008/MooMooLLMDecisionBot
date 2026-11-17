@@ -145,6 +145,9 @@ class Runtime:
         self.execution = ExecutionEngine(
             store, session, self.portfolio, self.validator, self.calendar, cfg,
             now=now, alert=self._alert, operator_confirm=operator_confirm)
+        self.execution.on_reconciliation_anomaly = lambda ticker, reason: self.triggers.request_cycle(
+            ticker, {"kind": "reconciliation_anomaly", "reason": reason,
+                     "safety_critical": True}, lane="fast")
         self.client = client or QcaClient(UnconfiguredTransport(), BudgetLedger(cfg, now=now))
         self.risk = RiskEngine(store, cfg, self.portfolio, self.calendar, self.execution,
                                client=self.client, trigger_engine=self.triggers,

@@ -562,3 +562,55 @@ def test_stale_sell_queues_moo_not_abandoned(env):
     assert engine.submit_moo_exits() == ["filled"]
     assert current_state(store, did) == "filled"
 
+
+def _lose_gateway(fake):
+    fake.drop_connection()
+
+    def refuse():
+        raise BrokerError("gateway down")
+
+    fake.connect = refuse
+
+
+def test_gateway_loss_reports_a_reconciliation_anomaly(env):
+    store, clock, config, fake, session, portfolio, engine, alerts = env
+    seen = []
+    engine.on_reconciliation_anomaly = lambda t, r: seen.append((t, r))
+    did = make_approved(store, config, clock)
+    engine.queue_decision(did)
+    _lose_gateway(fake)
+    assert engine.drain() == ["unknown"]
+    assert seen and seen[0][0] == "NVDA"
+    assert "unknown" in seen[0][1]
+    assert "NVDA" in engine.blocked_tickers
+
+
+def test_unwired_anomaly_hook_keeps_the_alert_path(env):
+    store, clock, config, fake, session, portfolio, engine, alerts = env
+    assert engine.on_reconciliation_anomaly is None
+    did = make_approved(store, config, clock)
+    engine.queue_decision(did)
+    _lose_gateway(fake)
+    assert engine.drain() == ["unknown"]
+    assert alerts and "unknown" in alerts[0]
+
+
+def test_duplicate_with_unfindable_prior_order_reports_anomaly(env, monkeypatch):
+    store, clock, config, fake, session, portfolio, engine, alerts = env
+    seen = []
+    engine.on_reconciliation_anomaly = lambda t, r: seen.append((t, r))
+    did = make_approved(store, config, clock)
+    engine.queue_decision(did)
+
+    def duplicate(*a, **kw):
+        raise BrokerError("duplicate client order id")
+
+    def missing(*a, **kw):
+        raise BrokerError("not found")
+
+    monkeypatch.setattr(fake, "submit_order", duplicate)
+    monkeypatch.setattr(engine._session, "get_order_status", missing)
+    assert engine.drain() == ["unknown"]
+    assert seen and seen[0][0] == "NVDA"
+    assert "prior order not found" in seen[0][1]
+

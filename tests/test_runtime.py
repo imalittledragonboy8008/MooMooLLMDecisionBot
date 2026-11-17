@@ -30,6 +30,7 @@ from moomoo_bot.interpret import BudgetLedger, QcaClient
 from moomoo_bot.ranking import LeaderboardRow, latest_rows
 from moomoo_bot.runtime import LiveConfig, Runtime, bar_boundary
 from moomoo_bot.store.decision_log import append_transition, create_decision, current_state
+from moomoo_bot.triggers import is_safety_critical
 
 PRICES = {"NVDA": 100.0, "AMD": 120.0, "SPY": 500.0}
 TICKERS = sorted(PRICES)
@@ -510,3 +511,13 @@ async def test_a_failing_tick_alerts_and_does_not_end_the_run(env, monkeypatch):
     await rt.run(stop=stop, tick_seconds=0)
     assert len(calls) == 2
     assert any("broker exploded" in a for a in env.alerts)
+
+
+def test_reconciliation_anomaly_routes_as_safety_critical_fast_cycle(env):
+    rt = env.runtime
+    rt.triggers.demote_fast_lane = True  # governor armed against ordinary news
+    rt.execution.on_reconciliation_anomaly("NVDA", "order abc unknown after gateway loss")
+    cycle = rt.triggers.dequeue()
+    assert cycle is not None and cycle.lane == "fast"
+    assert cycle.triggers[0]["kind"] == "reconciliation_anomaly"
+    assert is_safety_critical(cycle.triggers[0])

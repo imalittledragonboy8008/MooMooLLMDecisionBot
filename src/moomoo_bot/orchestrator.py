@@ -235,16 +235,22 @@ class Orchestrator:
             self._triggers.demote_fast_lane = gov["demote"]
         evidence_ids = list(dict.fromkeys(cycle.interpretation_ids + cycle.source_item_ids))
         trigger = {"lane": cycle.lane, "cycle_id": cycle.cycle_id, "triggers": cycle.triggers}
+        safety_critical = any(is_safety_critical(t) for t in cycle.triggers)
+        budget = int(config.get("budgets.per_cycle_token_budget", 150_000))
+        if safety_critical:
+            # a halt, gap, breach or kill must still finish once the ordinary
+            # allowance is spent: a bounded reserve, not an uncapped cycle (§12)
+            budget += int(config.get("budgets.safety_cycle_token_reserve", 50_000))
         cyc = _Cycle(
             decision_id="", ticker=cycle.ticker, cycle_id=cycle.cycle_id, config=config,
             timeout=float(config.get("budgets.agent_timeout_seconds", 180)),
-            budget=int(config.get("budgets.per_cycle_token_budget", 150_000)),
+            budget=budget,
             available_evidence_ids=list(evidence_ids),
             entry_anchor=next((t for t in cycle.triggers
                                if t.get("kind") == "leaderboard_entry"), None),
         )
         try:
-            if not gov["allow_new"] and not any(is_safety_critical(t) for t in cycle.triggers):
+            if not gov["allow_new"] and not safety_critical:
                 # an exhausted budget stops discretionary work only: a halt,
                 # gap, breach or kill is still handled immediately (§12)
                 cyc.decision_id = create_decision(

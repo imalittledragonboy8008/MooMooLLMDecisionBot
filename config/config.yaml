@@ -189,6 +189,10 @@ budgets:
   daily_token_budget: 2000000
   monthly_token_budget: 30000000
   per_cycle_token_budget: 150000
+  # safety-critical cycles (halt, gap, breach, kill, forced close, reconciliation
+  # anomaly) get this much extra so they still finish once the ordinary allowance
+  # is spent — a bounded reserve, never an uncapped cycle (§12)
+  safety_cycle_token_reserve: 50000
   governor_demote_fraction: 0.8       # at 80%: demote fast lane, restrict critic, fanout->1
   agent_retries: 2
   schema_repairs: 1
@@ -293,6 +297,7 @@ leaderboard:
     cluster_similarity: 0.6           # mirrors triggers.cluster_similarity: 10 copies = 1 catalyst
     min_source_quality: 0.5           # below this, news may only SUBTRACT (never add risk)
     min_confidence: 0.5               # confidence = 1 - interpretation.uncertainty
+    min_relevance: 0.0                # continuous relevance floor; 0.0 = legacy "any non-zero"
     block_severity: 0.7               # net <= -0.7 => block_new_longs risk observation
     block_origin: leaderboard_news
 

@@ -26,7 +26,7 @@ from typing import Any, Protocol
 from ..clock import now_utc, to_utc_iso
 from ..config import ConfigSnapshot
 from ..store.retrieval import jaccard, shingles
-from ..store.schemas import provenance_key
+from ..store.schemas import coerce_relevance, provenance_key
 from ..store.store import EvidenceStore, Record
 from .normalize import clamp
 
@@ -112,6 +112,8 @@ class NewsVelocity:
         self._config = config
         self._now = now
         self._risk = risk_sink
+        # 0.0 keeps the legacy truthiness gate: any relevance above zero counts
+        self._min_relevance = float(self._cfg("min_relevance", 0.0))
 
     def _cfg(self, key: str, default: Any) -> Any:
         return self._config.get(f"leaderboard.news.{key}", default)
@@ -124,7 +126,8 @@ class NewsVelocity:
         for rec in self._store.query(type="interpretation", since=since, until=now,
                                      limit=10000):
             p = rec.payload
-            if p.get("ticker") != ticker or p.get("abstain") or not p.get("relevant"):
+            if (p.get("ticker") != ticker or p.get("abstain") or not p.get("relevant")
+                    or coerce_relevance(p["relevant"]) <= self._min_relevance):
                 continue
             sid = p.get("source_item_id") or ""
             prev = out.get(sid)

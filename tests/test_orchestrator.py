@@ -572,3 +572,49 @@ def test_dst_gap_schedule_logged_and_alerted(env):
     e["clock"].t = datetime(2027, 3, 14, 10, 0, tzinfo=ET)  # 02:30 does not exist
     assert e["orch"].scheduled_reviews_due() == []
     assert any("02:30" in a and "2027-03-14" in a for a in e["alerts"])
+
+
+def _orch_with_budget(e, **over):
+    return Orchestrator(e["store"], make_config(**over), e["client"], e["portfolio"],
+                        e["validator"], e["engine"], MarketCalendar(),
+                        trigger_engine=e["triggers"], now=e["clock"],
+                        alert=e["alerts"].append)
+
+
+def _halt_cycle(e):
+    return CycleInput(cycle_id="c-halt", ticker="NVDA", lane="fast",
+                      interpretation_ids=[e["iid"]], source_item_ids=[e["sid"]],
+                      triggers=[{"kind": "hard_event", "event_type": "halt",
+                                 "safety_critical": True}])
+
+
+def test_ordinary_cycle_abandons_when_per_cycle_budget_spent(env):
+    e = env
+    # analyze(50) + analyze(50) reaches the 100 cap before propose is dispatched
+    orch = _orch_with_budget(e, **{"budgets.per_cycle_token_budget": 100,
+                                   "budgets.safety_cycle_token_reserve": 1000})
+    orch.run(e["cycle"])
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert current_state(e["store"], did) == "abandoned"
+    assert ("research_decision", "propose") not in e["transport"].calls
+
+
+def test_safety_cycle_finishes_on_the_reserved_budget(env):
+    e = env
+    orch = _orch_with_budget(e, **{"budgets.per_cycle_token_budget": 100,
+                                   "budgets.safety_cycle_token_reserve": 1000})
+    orch.run(_halt_cycle(e))
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert current_state(e["store"], did) != "abandoned"
+    assert ("research_decision", "propose") in e["transport"].calls
+    assert not any("per-cycle token budget" in a for a in e["alerts"])
+
+
+def test_safety_reserve_is_bounded_not_an_exemption(env):
+    e = env
+    orch = _orch_with_budget(e, **{"budgets.per_cycle_token_budget": 100,
+                                   "budgets.safety_cycle_token_reserve": 0})
+    orch.run(_halt_cycle(e))
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert current_state(e["store"], did) == "abandoned"
+    assert any("per-cycle token budget" in a for a in e["alerts"])

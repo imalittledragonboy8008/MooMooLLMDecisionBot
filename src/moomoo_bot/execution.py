@@ -89,6 +89,9 @@ class ExecutionEngine:
         self._moo_queue: list[dict] = []
         self._pending_exits: list[dict] = []  # exits awaiting fresh data (§9.4), retried by drain
         self.on_activity: Callable[[], None] | None = None  # S14 liveness heartbeat hook
+        # broker state we cannot resolve: reported as a fact, routed as a
+        # safety-critical trigger by the host (never inferred from alert text)
+        self.on_reconciliation_anomaly: Callable[[str, str], None] | None = None
         self.control_state = None  # S14 operator control: pause/kill block entries, never exits
 
     @property
@@ -464,6 +467,8 @@ class ExecutionEngine:
             self._blocked_tickers.add(ticker)
             if self._alert:
                 self._alert(f"order {coid} unknown — {ticker} entries blocked until reconciled")
+            if self.on_reconciliation_anomaly:
+                self.on_reconciliation_anomaly(ticker, f"order {coid} unknown after gateway loss")
             return "unknown"
         except BrokerError as exc:
             if "duplicate" in str(exc).lower():
@@ -482,7 +487,10 @@ class ExecutionEngine:
         except BrokerError:
             self._order_transition(order_id, "unknown", actor="execution",
                                    reason="duplicate rejected but prior order not found")
-            self._blocked_tickers.add(self._store.get(order_id).payload["ticker"])
+            ticker = self._store.get(order_id).payload["ticker"]
+            self._blocked_tickers.add(ticker)
+            if self.on_reconciliation_anomaly:
+                self.on_reconciliation_anomaly(ticker, "duplicate rejected but prior order not found")
             return "unknown"
         self._apply_status(order_id, did, status, actor="reconciliation")
         return "duplicate_reconciled"
