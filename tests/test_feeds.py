@@ -9,8 +9,9 @@ import pytest
 
 from moomoo_bot.clock import now_utc
 from moomoo_bot.config import ConfigManager, ConfigSnapshot, Secrets
-from moomoo_bot.feeds import (FeedItem, FeedRunner, RedditConnector, RssConnector,
-                              SecFilingsConnector, XConnector, build_connectors, parse_feed)
+from moomoo_bot.feeds import (AlpacaNewsConnector, FeedItem, FeedRunner, RedditConnector,
+                              RssConnector, SecFilingsConnector, XConnector,
+                              build_connectors, parse_feed)
 from moomoo_bot.store.store import EvidenceStore
 
 EDGAR = json.dumps({"hits": {"hits": [{"_source": {
@@ -30,6 +31,15 @@ MACRO_ATOM = b"""<feed xmlns="http://www.w3.org/2005/Atom"><entry>
 REDDIT = json.dumps({"data": {"children": [{"data": {
     "title": "NVDA to the moon", "selftext": "discussion", "permalink": "/r/x/1",
     "created_utc": 1794800000}}]}}).encode()
+
+ALPACA_NEWS = json.dumps({"news": [
+    {"id": 1, "headline": "Nvidia unveils chip", "summary": "NVDA summary",
+     "symbols": ["NVDA", "AMD", "ZZZ"], "created_at": "2026-11-16T15:00:00Z",
+     "url": "https://alpaca.example/a"},
+    {"id": 2, "headline": "Sector wrap", "summary": "no universe symbols",
+     "symbols": [], "created_at": "2026-11-16T16:00:00Z",
+     "url": "https://alpaca.example/b"},
+]}).encode()
 
 
 def make_config(**feed_overrides):
@@ -145,6 +155,48 @@ def test_x_with_token_fetches(tmp_path):
     assert items[0].source == "x" and items[0].event_type == "social"
     assert items[0].is_official is False
     assert seen["headers"]["Authorization"] == "Bearer token"
+
+
+def test_alpaca_news_fetches_with_headers_and_filters_symbols():
+    seen = {}
+
+    def get(url, headers=None):
+        seen["url"], seen["headers"] = url, headers
+        return ALPACA_NEWS
+
+    items = AlpacaNewsConnector(["NVDA", "AMD"], "key-id", "key-secret",
+                                http_get=get).fetch()
+    assert "symbols=NVDA,AMD" in seen["url"] and "sort=desc" in seen["url"]
+    assert seen["headers"] == {"APCA-API-KEY-ID": "key-id",
+                               "APCA-API-SECRET-KEY": "key-secret"}
+    assert [i.tickers for i in items] == [["NVDA", "AMD"], []]  # ZZZ not in universe
+    assert items[0].source == "alpaca_news" and items[0].event_type == "news"
+    assert items[0].is_official is False
+    assert items[0].effective_at.isoformat() == "2026-11-16T15:00:00+00:00"
+
+
+def test_alpaca_news_build_skips_without_keys_and_survives_api_errors(tmp_path):
+    cfg = make_config(alpaca_news=True, sec_filings=False, earnings=False,
+                      news=False, macro=False)
+    connectors = build_connectors(cfg, Secrets(tmp_path / "none.yaml"),
+                                  http_get=lambda url, headers=None: ALPACA_NEWS)
+    assert "alpaca_news" not in connectors  # no keys -> no connector, no fetch
+
+    secrets_path = tmp_path / "secrets.yaml"
+    secrets_path.write_text("alpaca:\n  api_key_id: kid\n  api_secret_key: sekrit\n")
+    store = EvidenceStore()
+    runner = FeedRunner(store, build_connectors(
+        cfg, Secrets(secrets_path), http_get=lambda url, headers=None: ALPACA_NEWS))
+    assert runner.poll_once() == 2
+    assert all("sekrit" not in json.dumps(r.payload)
+               for r in store.query(type="feed_item"))
+
+    error = build_connectors(
+        cfg, Secrets(secrets_path),
+        http_get=lambda url, headers=None: b'{"message": "unauthorized"}')
+    runner = FeedRunner(EvidenceStore(), error)
+    assert runner.poll_once() == 0
+    assert runner.health["alpaca_news"]["errors"] == 1
 
 
 def test_naive_minus_0000_pubdate_lands_with_utc(tmp_path):

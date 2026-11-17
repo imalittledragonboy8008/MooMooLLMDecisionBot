@@ -1,5 +1,5 @@
-"""Feed connectors (PRD §1, plan S5): filings, earnings, news, macro, optional
-X/Reddit. Every item lands in the evidence store with event_type/is_official
+"""Feed connectors (PRD §1, plan S5): filings, earnings, news (RSS and Alpaca),
+macro, optional X/Reddit. Every item lands in the evidence store with event_type/is_official
 metadata (§6 routes on it without an LLM) and is deduplicated. Missing or
 failing feeds never block anything — no feed is a trading dependency.
 """
@@ -196,6 +196,42 @@ class SecFilingsConnector:
         return out
 
 
+class AlpacaNewsConnector:
+    """Alpaca News API (Benzinga newswire) for the whole universe in one call;
+    API keys travel only in request headers, never in items or the store."""
+
+    def __init__(self, tickers: list[str], api_key_id: str, api_secret_key: str, *,
+                 http_get: HttpGet = default_http_get):
+        self.name = "alpaca_news"
+        self._tickers = tickers
+        self._headers = {"APCA-API-KEY-ID": api_key_id,
+                         "APCA-API-SECRET-KEY": api_secret_key}
+        self._http = http_get
+
+    def fetch(self) -> list[FeedItem]:
+        now = now_utc()
+        # shortcut: newest 50 articles per 60s poll suffice for this universe;
+        # add next_page_token paging if a poll can miss articles.
+        url = (f"https://data.alpaca.markets/v1beta1/news"
+               f"?symbols={','.join(self._tickers)}&limit=50&sort=desc")
+        data = json.loads(self._http(url, headers=self._headers))
+        if "news" not in data:
+            raise ValueError(f"unexpected Alpaca response shape: {str(data)[:200]}")
+        out = []
+        for article in data["news"]:
+            # attribute only universe symbols; an unattributed item still lands
+            tickers = [s for s in article.get("symbols") or [] if s in self._tickers]
+            out.append(FeedItem(
+                source=self.name, tickers=tickers,
+                title=article.get("headline", ""),
+                raw=article.get("summary") or article.get("headline", ""),
+                event_type="news", is_official=False,
+                effective_at=_parse_date(article.get("created_at"), now),
+                url=article.get("url", ""),
+            ))
+        return out
+
+
 class RedditConnector:
     def __init__(self, tickers: list[str], *, http_get: HttpGet = default_http_get):
         self.name = "reddit"
@@ -274,6 +310,15 @@ def build_connectors(config: ConfigSnapshot, secrets: Secrets, *,
         connectors["macro_official"] = RssConnector(
             "macro_official", feeds.get("macro_urls", []), "macro", True,
             tickers, http_get=http_get)
+    if feeds.get("alpaca_news", False):
+        key_id = secrets.get("alpaca.api_key_id")
+        secret = secrets.get("alpaca.api_secret_key")
+        if not key_id or not secret:
+            log.warning("feeds.alpaca_news enabled but secrets has no alpaca keys — "
+                        "Alpaca connector skipped")
+        else:
+            connectors["alpaca_news"] = AlpacaNewsConnector(
+                tickers, key_id, secret, http_get=http_get)
     if feeds.get("reddit", False):
         connectors["reddit"] = RedditConnector(tickers, http_get=http_get)
     if feeds.get("x", False):
