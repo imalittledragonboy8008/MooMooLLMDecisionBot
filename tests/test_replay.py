@@ -21,6 +21,8 @@ from moomoo_bot.replay import (BarReplay, ReplayBroker, ReplayClock, changed_key
                                compare_configs, recorded_bars, render_comparison)
 from moomoo_bot.store.store import EvidenceStore
 
+pytestmark = pytest.mark.slow
+
 CALENDAR = MarketCalendar()
 PRICES = {"NVDA": 100.0, "AMD": 120.0, "TSLA": 240.0}
 

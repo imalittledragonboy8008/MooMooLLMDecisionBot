@@ -25,3 +25,6 @@ packages = ["src/moomoo_bot"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+markers = [
+    "slow: full bar-replay harness runs, ~15s of the 25s suite; deselect with -m 'not slow'",
+]

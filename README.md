@@ -48,6 +48,7 @@ sessions (see below).
 uv sync                     # Python 3.12 + deps
 cp config/secrets.example.yaml config/secrets.yaml   # fill in; gitignored
 uv run pytest               # test suite
+uv run pytest -m 'not slow'  # same suite minus the replay harness (~10s vs ~25s)
 ```
 
 No local gateway is needed: the broker talks to the moomoo MCP server through
