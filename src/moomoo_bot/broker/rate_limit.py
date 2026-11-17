@@ -17,6 +17,7 @@ class RateLimiter:
         self._limits = limits or {
             "order": (10, 30.0),
             "quote": (30, 30.0),
+            "kline": (30, 30.0),
         }
         self._calls: dict[str, deque[float]] = {k: deque() for k in self._limits}
         self._lock = threading.Lock()
@@ -39,3 +40,15 @@ class RateLimiter:
             if time.monotonic() + wait > deadline:
                 raise TimeoutError(f"rate limit wait exceeded for {kind!r}")
             time.sleep(min(wait, 0.25))
+
+
+def rate_limiter_from_config(config) -> RateLimiter:
+    """Build the limiter from broker.rate_limits. Kline reads get their own
+    budget so a universe-wide bar sweep cannot starve quote/order calls."""
+    window = 30.0
+    limits = {
+        "order": (int(config.get("broker.rate_limits.order_calls_per_30s", 10)), window),
+        "quote": (int(config.get("broker.rate_limits.quote_calls_per_30s", 30)), window),
+        "kline": (int(config.get("broker.rate_limits.kline_calls_per_30s", 30)), window),
+    }
+    return RateLimiter(limits)

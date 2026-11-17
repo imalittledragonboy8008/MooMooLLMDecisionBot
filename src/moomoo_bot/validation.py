@@ -8,15 +8,21 @@ pending ⇒ whole-share rounding; min_trade_notional prevents dust orders.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
+
+from jsonschema import Draft202012Validator, ValidationError
 
 from .calendar import MarketCalendar
 from .clock import now_utc, to_utc_iso
+from .competition import CompetitionGuard, instrument_eligibility
 from .config import ConfigSnapshot
 from .portfolio import PortfolioState, PortfolioSnapshot
 from .store.citations import validate_citations
@@ -27,7 +33,8 @@ log = logging.getLogger(__name__)
 
 KILL_PROVENANCE = provenance_key("portfolio", "price_drawdown", "kill_switch")
 _PROPOSAL_FIELDS = ("action", "ticker", "target_weight", "thesis", "thesis_evidence_ids",
-                    "invalidation", "horizon", "confidence", "cited_evidence_ids")
+                    "invalidation", "horizon", "confidence", "cited_evidence_ids",
+                    "reference_price")
 
 
 @dataclass
@@ -36,6 +43,59 @@ class ValidationResult:
     reasons: list[str] = field(default_factory=list)
     orders: list[dict[str, Any]] = field(default_factory=list)
     repairable: bool = False  # schema-invalid: one repair attempt is allowed
+
+
+@dataclass(frozen=True)
+class FactorGroup:
+    """A concentration group and the cap that binds it. Static groups come from
+    risk.factor_groups; dynamic ones (correlation clusters, sectors) arrive
+    through an injected provider and are enforced by the SAME code path."""
+
+    name: str
+    members: tuple[str, ...]
+    max_weight: float
+
+
+_AGENT_CONTRACTS = {
+    "news_macro_analyst": "news_macro_analysis",
+    "fundamental_analyst": "fundamental_analysis",
+    "technical_view": "technical_view",
+    "critic": "critic_findings",
+    "portfolio_manager": "portfolio_assessment",
+}
+
+
+@lru_cache(maxsize=None)
+def _agent_validator(role: str) -> Draft202012Validator:
+    path = Path(__file__).with_name("contracts") / f"{_AGENT_CONTRACTS[role]}.schema.json"
+    return Draft202012Validator(json.loads(path.read_text(encoding="utf-8")))
+
+
+def validate_agent_output(role: str, raw: Any, context: dict) -> None:
+    try:
+        _agent_validator(role).validate(raw)
+    except ValidationError as exc:
+        raise SchemaError(f"{role}: {exc.message}") from exc
+    if "ticker" in raw and "ticker" in context and raw["ticker"] != context["ticker"]:
+        raise SchemaError(f"{role}: ticker must match {context['ticker']!r}")
+    available = {e["id"] for key in ("evidence", "interpretations", "targeted_evidence")
+                 for e in context.get(key, [])}
+    if context.get("features_id"):
+        available.add(context["features_id"])
+
+    def check(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "evidence_ids" and not set(value) <= available:
+                    raise SchemaError(f"{role}: evidence_ids must reference supplied evidence")
+                check(value)
+        elif isinstance(node, list):
+            for value in node:
+                check(value)
+        elif isinstance(node, float) and not math.isfinite(node):
+            raise SchemaError(f"{role}: numeric fields must be finite")
+
+    check(raw)
 
 
 def coerce_proposal(raw: dict[str, Any]) -> Proposal:
@@ -48,12 +108,17 @@ def coerce_proposal(raw: dict[str, Any]) -> Proposal:
 class ProposalValidator:
     def __init__(self, store: EvidenceStore, config: ConfigSnapshot,
                  portfolio: PortfolioState, calendar: MarketCalendar, *,
-                 now: Callable[[], datetime] = now_utc):
+                 now: Callable[[], datetime] = now_utc,
+                 extra_factors: Callable[[], Iterable[FactorGroup]] | None = None,
+                 entry_gate: Callable[[str], str | None] | None = None):
         self._store = store
         self._config = config
         self._portfolio = portfolio
         self._calendar = calendar
         self._now = now
+        self._extra_factors = extra_factors
+        self._entry_gate = entry_gate
+        self._competition = CompetitionGuard(store, calendar, config, now=now)
         self._stale_seconds = config.get("state.state_stale_seconds", 60)
         self._max_position = config.get("risk.max_position_pct", 0.25)
         self._max_factor = config.get("risk.max_factor_pct", 0.40)
@@ -236,13 +301,13 @@ class ProposalValidator:
             proposal.validate(self._max_position)
         except (SchemaError, TypeError) as exc:
             return ValidationResult(False, [f"schema: {exc}"], repairable=True)
-        if proposal.action in ("hold", "no-action"):
-            return ValidationResult(True)  # caller terminates the decision abandoned
         if expected_ticker is not None and proposal.ticker != expected_ticker:
             # §7/§8.1: proposal, decision, thesis and order must name one ticker
             return ValidationResult(False, [
                 f"schema: proposal ticker {proposal.ticker!r} != cycle ticker "
                 f"{expected_ticker!r}"], repairable=True)
+        if proposal.action in ("hold", "no-action"):
+            return ValidationResult(True)  # caller terminates the decision abandoned
 
         cited = list(dict.fromkeys(list(proposal.cited_evidence_ids)
                                    + list(proposal.thesis_evidence_ids)))
@@ -274,20 +339,47 @@ class ProposalValidator:
                 repairable=True)
 
         if order["side"] == "buy":
+            # the bot's own rank gate fires before the competition wall: only a
+            # confirmed top-5 name may add risk. Exits never reach this branch.
+            if self._entry_gate is not None:
+                blocked = self._entry_gate(proposal.ticker)
+                if blocked:
+                    return ValidationResult(False, [f"entry gate: {blocked}"])
             if not self._portfolio.entries_allowed():
                 return ValidationResult(False, ["entries blocked: gateway down or stale state"])
             if self.daily_loss_blocked(snapshot):
                 return ValidationResult(False, ["daily loss stop active"])
             if self.kill_switch_blocked(snapshot):
                 return ValidationResult(False, ["drawdown kill switch active (operator resumes)"])
-            if self._factor_cap_breach(proposal.ticker, proposal.target_weight, snapshot):
+            # Competition guardrails. Entries only: an exit must never be trapped
+            # by a cap, even for a holding that has drifted out of eligibility.
+            eligible, why = instrument_eligibility(
+                snapshot.instruments.get(proposal.ticker), order["price"],
+                self._competition.rules, self._now())
+            if not eligible:
+                return ValidationResult(False, [f"competition universe: {why}"])
+            if not self._competition.order_budget_available():
                 return ValidationResult(False, [
-                    f"factor concentration cap {self._max_factor:.0%} breached"])
-            if order["notional"] > snapshot.account.cash + sells_proceeds:
+                    f"competition: {self._competition.rules.max_executed_orders_per_day} "
+                    f"executed orders/day reached"])
+            if self._competition.position_cap_breach(proposal.ticker, snapshot):
                 return ValidationResult(False, [
-                    f"insufficient buying power: need {order['notional']:.2f}, "
+                    f"competition: {self._competition.rules.max_positions} position cap reached"])
+            if self._competition.single_stock_breach(proposal.ticker, snapshot, order["notional"]):
+                return ValidationResult(False, [
+                    f"competition: single-stock exposure would exceed "
+                    f"{self._competition.rules.max_single_stock_pct:.0%}"])
+            breach = self.factor_breach(proposal.ticker, proposal.target_weight, snapshot)
+            if breach:
+                return ValidationResult(False, [f"factor concentration cap breached: {breach}"])
+            reserve = self._competition.cost_reserve(order["notional"])
+            needed = order["notional"] + reserve
+            if needed > snapshot.account.cash + sells_proceeds:
+                return ValidationResult(False, [
+                    f"insufficient buying power: need {needed:.2f} "
+                    f"(incl. {reserve:.2f} simulator cost reserve), "
                     f"cash {snapshot.account.cash:.2f} + sell proceeds {sells_proceeds:.2f}"])
-            if sells_proceeds > 0 and order["notional"] > snapshot.account.cash:
+            if sells_proceeds > 0 and needed > snapshot.account.cash:
                 order["funded_by_sells"] = True  # funded pair: sells submit first
         else:
             pos = next((p for p in snapshot.positions if p.ticker == proposal.ticker), None)
@@ -296,25 +388,31 @@ class ProposalValidator:
                 return ValidationResult(False, ["long-only: sell exceeds position"])
         return ValidationResult(True, orders=[order])
 
-    def _factor_cap_breach(self, ticker: str, target_weight: float,
-                           snapshot: PortfolioSnapshot) -> bool:
+    def _factor_groups_now(self) -> list[FactorGroup]:
+        groups = [FactorGroup(name, tuple(members), self._max_factor)
+                  for name, members in self._factor_groups.items()]
+        if self._extra_factors is not None:
+            groups.extend(self._extra_factors())
+        return groups
+
+    def factor_breach(self, ticker: str, target_weight: float,
+                      snapshot: PortfolioSnapshot) -> str | None:
+        """Entries only: the sell branch never calls this, so no concentration
+        cap can block an exit. The first binding group is the reported reason.
+        Public because execution re-checks it at submission: holdings and equity
+        move between validation and the broker call."""
         equity = snapshot.account.equity
         if equity <= 0:
-            return True
-        for group in self._factor_groups.values():
-            if ticker not in group:
+            return "equity unavailable"
+        held = {p.ticker: p.market_val / equity for p in snapshot.positions}
+        for group in self._factor_groups_now():
+            if ticker not in group.members:
                 continue
-            weight = 0.0
-            for member in group:
-                if member == ticker:
-                    weight += target_weight
-                else:
-                    pos = next((p for p in snapshot.positions if p.ticker == member), None)
-                    if pos:
-                        weight += pos.market_val / equity
-            if weight > self._max_factor + 1e-9:
-                return True
-        return False
+            weight = target_weight + sum(w for t, w in held.items()
+                                         if t != ticker and t in group.members)
+            if weight > group.max_weight + 1e-9:
+                return f"{group.name} would reach {weight:.1%} (cap {group.max_weight:.1%})"
+        return None
 
     def validate_with_repair(self, raw: Any, decision_id: str,
                              decision_started_at: datetime,

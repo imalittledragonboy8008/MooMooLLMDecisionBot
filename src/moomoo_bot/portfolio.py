@@ -19,7 +19,15 @@ from types import MappingProxyType
 from typing import Callable
 
 from .broker.session import BrokerSession
-from .broker.types import AccountInfo, BrokerError, NotConnectedError, OrderStatus, Position, Quote
+from .broker.types import (
+    AccountInfo,
+    BrokerError,
+    InstrumentInfo,
+    NotConnectedError,
+    OrderStatus,
+    Position,
+    Quote,
+)
 from .calendar import MarketCalendar, SessionInfo
 from .clock import et_date, now_utc
 from .store.schemas import RiskObservation, provenance_key
@@ -38,6 +46,7 @@ class PortfolioSnapshot:
     positions: tuple[Position, ...]
     open_orders: tuple[OrderStatus, ...]
     quotes: Mapping[str, Quote]
+    instruments: Mapping[str, InstrumentInfo] = MappingProxyType({})
 
     def is_fresh(self, now: datetime, stale_seconds: float) -> bool:
         return (now - self.as_of).total_seconds() <= stale_seconds
@@ -153,6 +162,24 @@ class PortfolioState:
                 recorded_at=self._now(), subject=ticker,
             )
 
+        # Competition eligibility facts. A failed batch keeps the last known
+        # rows; they age out via competition.instrument_stale_seconds, so a
+        # prolonged outage blocks entries rather than trading on stale facts.
+        instruments: dict[str, InstrumentInfo] = {}
+        try:
+            rows = self._session.get_instrument_info(self._tickers)
+        except NotConnectedError as exc:
+            self._enter_no_new_entries(f"gateway down: {exc}")
+            return self._snapshot
+        except BrokerError as exc:
+            log.warning("instrument metadata failed: %s — keeping last known", exc)
+            rows = []
+        for info in rows:
+            instruments[info.ticker] = info
+        if self._snapshot is not None:
+            for ticker, info in self._snapshot.instruments.items():
+                instruments.setdefault(ticker, info)
+
         changed = (self._snapshot is None
                    or (account, positions, open_orders) != (
                        self._snapshot.account, self._snapshot.positions,
@@ -163,6 +190,7 @@ class PortfolioState:
             as_of=now, state_version=self._version, account=account,
             positions=positions, open_orders=open_orders,
             quotes=MappingProxyType(quotes),
+            instruments=MappingProxyType(instruments),
         )
         self._check_staleness(now)
         return self._snapshot

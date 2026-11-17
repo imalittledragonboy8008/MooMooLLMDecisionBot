@@ -11,14 +11,16 @@ never silently folded into wall-clock deltas.
 from __future__ import annotations
 
 import logging
+import math
 import statistics
 from collections.abc import Callable
 from datetime import date, datetime
 from typing import Any
 
-from .broker.types import Quote
+from .bars import BarRecorder, regime_of
+from .broker.types import Bar, Quote
 from .calendar import MarketCalendar
-from .clock import et_date, now_utc
+from .clock import et_date, now_utc, to_et, to_utc_iso
 from .config import ConfigSnapshot
 from .portfolio import PortfolioSnapshot
 from .store.store import EvidenceStore
@@ -153,6 +155,214 @@ class FeatureEngine:
             "feature_snapshot", payload, producer="feature_engine",
             effective_at=snapshot.as_of, recorded_at=now, subject=ticker, links=links,
         )
+
+
+# -- intraday features on completed 15-min bars (plan P2) ----------------------
+#
+# Bars arrive forward-adjusted from the kline feed (leaderboard.bars.autype),
+# so no second split adjustment is applied here — adjusting twice would corrupt
+# every ratio. Every function below is pure and takes COMPLETED bars, oldest
+# first; a forming bar must be filtered out by the caller (BarRecorder does it).
+
+
+def split_sessions(bars: list[Bar]) -> dict[date, list[Bar]]:
+    out: dict[date, list[Bar]] = {}
+    for bar in sorted(bars, key=lambda b: b.end):
+        out.setdefault(to_et(bar.end).date(), []).append(bar)
+    return out
+
+
+def true_ranges(bars: list[Bar]) -> list[float]:
+    """Classic true range; the first bar has no prior close so it uses high-low."""
+    out: list[float] = []
+    for i, bar in enumerate(bars):
+        if i == 0:
+            out.append(bar.high - bar.low)
+            continue
+        prev = bars[i - 1].close
+        out.append(max(bar.high - bar.low, abs(bar.high - prev), abs(bar.low - prev)))
+    return out
+
+
+def atr(bars: list[Bar], window: int = 14) -> float | None:
+    ranges = true_ranges(bars)
+    if not ranges or window <= 0:
+        return None
+    return statistics.fmean(ranges[-window:])
+
+
+def atr_pct(bars: list[Bar], window: int = 14) -> float | None:
+    value = atr(bars, window)
+    if value is None or not bars or bars[-1].close <= 0:
+        return None
+    return value / bars[-1].close
+
+
+def running_vwaps(bars: list[Bar]) -> list[float | None]:
+    """Session VWAP after each bar: sum(typical price x volume) / sum(volume),
+    typical = (high + low + close) / 3. Zero-volume bars carry no weight."""
+    out: list[float | None] = []
+    pv = 0.0
+    vol = 0.0
+    for bar in bars:
+        typical = (bar.high + bar.low + bar.close) / 3.0
+        pv += typical * bar.volume
+        vol += bar.volume
+        out.append(pv / vol if vol > 0 else None)
+    return out
+
+
+def session_vwap(bars: list[Bar]) -> float | None:
+    vwaps = running_vwaps(bars)
+    return vwaps[-1] if vwaps else None
+
+
+def vwap_adherence(bars: list[Bar]) -> float | None:
+    """Fraction of the session's completed bars closing at/above the running
+    session VWAP: 1.0 = persisted above all day, 0.0 = never above, 0.5 = chop."""
+    vwaps = running_vwaps(bars)
+    pairs = [(b, v) for b, v in zip(bars, vwaps) if v is not None]
+    if not pairs:
+        return None
+    return sum(1 for b, v in pairs if b.close >= v) / len(pairs)
+
+
+def vwap_distance_atr(bars: list[Bar], window: int = 14) -> float | None:
+    """(last close - session VWAP) expressed in ATR units. Signed: positive
+    means extended above VWAP. None when ATR is zero (no scale to measure in)."""
+    vwap = session_vwap(bars)
+    scale = atr(bars, window)
+    if vwap is None or scale is None or scale <= 0 or not bars:
+        return None
+    return (bars[-1].close - vwap) / scale
+
+
+def roc(bars: list[Bar], n: int) -> float | None:
+    """n-bar rate of change within the session (no overnight gap folded in)."""
+    if n <= 0 or len(bars) <= n:
+        return None
+    base = bars[-1 - n].close
+    if base <= 0:
+        return None
+    return bars[-1].close / base - 1.0
+
+
+def rvol(bars: list[Bar], *, baseline_sessions: int = 5,
+         config: ConfigSnapshot | None = None) -> float | None:
+    """Relative volume vs the SAME time-of-day slot in prior sessions. When that
+    slot has no history, fall back to the same regime bucket; with neither, the
+    feature is degraded rather than compared against an unrelated time of day."""
+    if len(bars) < 2:
+        return None
+    last = bars[-1]
+    last_day = to_et(last.end).date()
+    slot = to_et(last.end).time()
+    prior = [b for b in bars[:-1] if to_et(b.end).date() != last_day]
+    if not prior:
+        return None
+    days = sorted({to_et(b.end).date() for b in prior})
+    keep = set(days[-baseline_sessions:]) if baseline_sessions > 0 else set(days)
+    prior = [b for b in prior if to_et(b.end).date() in keep]
+    same_slot = [b.volume for b in prior if to_et(b.end).time() == slot]
+    baseline: float | None = statistics.fmean(same_slot) if same_slot else None
+    if baseline is None and config is not None:
+        regime = regime_of(last.end, config)
+        peers = ([b.volume for b in prior if regime_of(b.end, config) == regime]
+                 if regime else [])
+        baseline = statistics.fmean(peers) if peers else None
+    if baseline is None or baseline <= 0:
+        return None
+    return last.volume / baseline
+
+
+def vol_profile(bars: list[Bar], config: ConfigSnapshot) -> dict[str, float | None]:
+    """Stdev of 15-min log returns per regime bucket — the intraday volatility
+    shape (open auction vs midday vs close), not a single all-day number."""
+    by_regime: dict[str, list[float]] = {}
+    for prev, cur in zip(bars, bars[1:]):
+        if prev.close <= 0 or cur.close <= 0:
+            continue
+        if to_et(prev.end).date() != to_et(cur.end).date():
+            continue  # an overnight gap is not an intraday return
+        regime = regime_of(cur.end, config)
+        if regime is None or regime_of(prev.end, config) != regime:
+            continue  # a return spanning two buckets belongs to neither
+        by_regime.setdefault(regime, []).append(math.log(cur.close / prev.close))
+    return {name: (statistics.pstdev(values) if len(values) >= 2 else None)
+            for name, values in sorted(by_regime.items())}
+
+
+class IntradayFeatures:
+    """Bar-close feature computation for the leaderboard. Pure reads from the
+    bar store; the computed values are persisted inside each leaderboard
+    snapshot so every score is reproducible from its inputs."""
+
+    def __init__(self, config: ConfigSnapshot, recorder: BarRecorder, *,
+                 now: Callable[[], datetime] = now_utc):
+        self._config = config
+        self._recorder = recorder
+        self._now = now
+
+    @property
+    def atr_window(self) -> int:
+        return int(self._config.get("leaderboard.features.atr_window", 14))
+
+    def compute(self, ticker: str, bars: list[Bar], *,
+                now: datetime | None = None) -> dict[str, Any]:
+        now = now or self._now()
+        cfg = self._config
+        window = self.atr_window
+        completed = [b for b in bars if b.completed and b.end <= now]
+        sessions = split_sessions(completed)
+        if not sessions:
+            return {"ticker": ticker, "as_of": to_utc_iso(now), "bar_end": None,
+                    "regime": None, "features": {}, "degraded": ["no_completed_bars"],
+                    "inputs": {"bar_count": 0, "session_bar_count": 0}}
+        session_date = max(sessions)
+        today = sessions[session_date]
+        min_bars = int(cfg.get("leaderboard.features.min_bars", 3))
+        roc_bars = cfg.get("leaderboard.momentum.roc_bars", [1, 2, 3])
+        features: dict[str, Any] = {
+            "atr": atr(today, window),
+            "atr_pct": atr_pct(today, window),
+            "vwap": session_vwap(today),
+            "vwap_distance_atr": vwap_distance_atr(today, window),
+            "vwap_adherence": vwap_adherence(today),
+            "rvol": rvol(completed, baseline_sessions=int(
+                cfg.get("leaderboard.features.rvol_baseline_sessions", 5)), config=cfg),
+            "roc": {str(n): roc(today, int(n)) for n in roc_bars},
+            "vol_profile": vol_profile(completed, cfg),
+            "last_close": today[-1].close,
+            "bar_volume": today[-1].volume,
+            "session_bar_count": len(today),
+        }
+        degraded = [name for name in ("atr_pct", "vwap", "vwap_adherence", "rvol")
+                    if features[name] is None]
+        if len(today) < min_bars:
+            degraded.append("insufficient_session_bars")
+        if any(v is None for v in features["roc"].values()):
+            degraded.append("roc_window")
+        return {
+            "ticker": ticker,
+            "as_of": to_utc_iso(now),
+            "bar_end": to_utc_iso(today[-1].end),
+            "session_date": session_date.isoformat(),
+            "regime": regime_of(today[-1].end, cfg),
+            "features": features,
+            "degraded": degraded,
+            "inputs": {"bar_count": len(completed), "session_bar_count": len(today),
+                       "atr_window": window, "adjusted_source": "kline_autype"},
+        }
+
+    def for_ticker(self, ticker: str, *, now: datetime | None = None,
+                   limit: int = 400) -> dict[str, Any]:
+        now = now or self._now()
+        return self.compute(ticker, self._recorder.completed(ticker, limit=limit, now=now),
+                            now=now)
+
+    def for_universe(self, tickers, *, now: datetime | None = None) -> dict[str, dict]:
+        now = now or self._now()
+        return {ticker: self.for_ticker(ticker, now=now) for ticker in tickers}
 
 
 def open_gap_pct(store: EvidenceStore, calendar: MarketCalendar, ticker: str,

@@ -1,0 +1,87 @@
+{
+  "interpretation": {
+    "relevant": 0.8,
+    "sentiment": "bullish",
+    "category": "earnings",
+    "thesis_impact": "supports",
+    "importance": 0.7,
+    "supporting_evidence": ["e1"],
+    "uncertainty": 0.3,
+    "abstain": false,
+    "reasoning_summary": "Datacenter revenue beat consensus; guidance raised on the same call.",
+    "event_time": null
+  },
+  "news_macro_analyst": {
+    "ticker": "NVDA",
+    "summary": "Earnings beat with raised guidance; macro backdrop is neutral for semis.",
+    "material_events": [
+      {
+        "event": "Q3 datacenter revenue above consensus and next-quarter guidance raised",
+        "direction": "bullish",
+        "evidence_ids": ["e1"]
+      }
+    ],
+    "macro_backdrop": "Rates steady; no fresh export-control headlines in the supplied evidence.",
+    "confidence": 0.7
+  },
+  "fundamental_analyst": {
+    "ticker": "NVDA",
+    "summary": "Margin and cash-flow strength support the datacenter growth thesis.",
+    "financial_health": {
+      "assessment": "Net cash balance sheet, expanding gross margin, strong free cash flow.",
+      "evidence_ids": ["e1"]
+    },
+    "positive_factors": [
+      {"factor": "Datacenter demand backlog extends into next year", "evidence_ids": ["e1"]}
+    ],
+    "negative_factors": [
+      {"factor": "Customer concentration among a few hyperscalers", "evidence_ids": ["e1"]}
+    ],
+    "confidence": 0.65
+  },
+  "technical_view": {
+    "ticker": "NVDA",
+    "trend": "up",
+    "vwap_read": "Price holding above session VWAP on completed bars.",
+    "momentum_read": "Positive 3-bar ROC with RVOL above its same-time-of-day baseline.",
+    "evidence_ids": ["f1"],
+    "confidence": 0.6
+  },
+  "portfolio_manager": {
+    "ticker": "NVDA",
+    "investigate": false,
+    "risk_level": 0.2,
+    "reason": "Drawdown band crossed but supplied evidence shows no structural deterioration.",
+    "trigger_type": "drawdown",
+    "evidence_ids": ["e1"],
+    "abstain": false,
+    "abstain_reason": null
+  },
+  "research_decision": {
+    "action": "buy",
+    "ticker": "NVDA",
+    "target_weight": 0.1,
+    "thesis": "Datacenter demand backlog supports sustained revenue growth.",
+    "thesis_evidence_ids": ["e1"],
+    "invalidation": "Guidance cut or a major hyperscaler defers orders.",
+    "horizon": "2-5 trading days",
+    "confidence": 0.6,
+    "cited_evidence_ids": ["e1"],
+    "reference_price": null
+  },
+  "critic": {
+    "summary": "Thesis rests on one earnings item; demand durability is untested.",
+    "failure_modes": ["Guidance raise proves one-off", "Customer concentration bites"],
+    "contradictory_evidence": [
+      {"description": "Prior-quarter commentary flagged hyperscaler digestion", "evidence_ids": ["e1"]}
+    ],
+    "missing_assumptions": ["Backlog converts to revenue on the stated schedule"],
+    "evidence_gaps": ["No independent demand-side confirmation"],
+    "missing_evidence_queries": [
+      {"keyword": "demand", "reason": "Confirm backlog conversion with a second source"}
+    ],
+    "severity": 0.4,
+    "recommend_revision": true,
+    "evidence_ids": ["e1"]
+  }
+}

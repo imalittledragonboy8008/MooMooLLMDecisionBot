@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "moomoo-bot/news_macro_analysis",
+  "title": "News/macro analyst output (§7)",
+  "description": "Read-only research. The analyst never proposes trades; every material event cites evidence supplied in the context.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["ticker", "summary", "material_events", "macro_backdrop", "confidence"],
+  "properties": {
+    "ticker": {"type": "string", "minLength": 1},
+    "summary": {"type": "string", "minLength": 1},
+    "material_events": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["event", "direction", "evidence_ids"],
+        "properties": {
+          "event": {"type": "string", "minLength": 1},
+          "direction": {"enum": ["bullish", "bearish", "neutral"]},
+          "evidence_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+        }
+      }
+    },
+    "macro_backdrop": {"type": "string"},
+    "confidence": {"type": "number", "minimum": 0, "maximum": 1}
+  }
+}

@@ -28,16 +28,19 @@ class Clock:
         self.t += timedelta(seconds=seconds)
 
 
-def make_config(**risk_over):
+def make_config(competition=None, **risk_over):
     risk = {"max_position_pct": 0.25, "max_factor_pct": 0.40,
             "factor_groups": {"semis_ai_hardware": ["NVDA", "AMD", "MU"],
                               "mega_cap_tech": ["GOOGL", "TSLA"]},
             "min_trade_notional": 50, "daily_loss_stop_pct": 0.03,
             "max_drawdown_pct": 0.10}
     risk.update(risk_over)
-    return ConfigSnapshot({"universe": {"tickers": ["NVDA", "AMD", "GOOGL", "MU", "TSLA"]},
-                           "risk": risk, "state": {"state_stale_seconds": 60},
-                           "trading": {"fractional_shares": "auto"}})
+    values = {"universe": {"tickers": ["NVDA", "AMD", "GOOGL", "MU", "TSLA"]},
+              "risk": risk, "state": {"state_stale_seconds": 60},
+              "trading": {"fractional_shares": "auto"}}
+    if competition is not None:
+        values["competition"] = competition
+    return ConfigSnapshot(values)
 
 
 def proposal(ticker="NVDA", target=0.10, action="buy", evidence=()):
@@ -190,8 +193,12 @@ def test_baseline_falls_back_to_avg_cost_without_quotes(env):
 
 def test_batch_buys_cannot_exceed_cash_plus_proceeds(env):
     store, clock, fake, portfolio, validator, eid = env
-    validator = ProposalValidator(store, make_config(max_position_pct=0.6, max_factor_pct=1.0),
-                                  portfolio, MarketCalendar(), now=clock)
+    # isolates sell-first funding: 60% targets need the competition ceiling
+    # relaxed, otherwise the single-stock rule rejects them first
+    validator = ProposalValidator(
+        store, make_config(max_position_pct=0.6, max_factor_pct=1.0,
+                           competition={"max_single_stock_pct": 1.0}),
+        portfolio, MarketCalendar(), now=clock)
     fill(fake, portfolio, "TSLA", "buy", 5.0, 240.0)  # 1200 position
     fake._cash = 100.0
     portfolio.refresh()  # equity 1300, cash 100
@@ -384,3 +391,11 @@ def test_expected_ticker_mismatch_is_repairable(env):
         wrong, "d1", started, lambda raw, reasons: proposal(evidence=[eid]),
         expected_ticker="NVDA")
     assert repaired.approved
+
+
+@pytest.mark.parametrize("action", ["hold", "no-action"])
+def test_hold_still_requires_cycle_ticker(env, action):
+    store, clock, fake, portfolio, validator, eid = env
+    wrong = proposal(ticker="AMD", action=action, evidence=[eid])
+    result = validator.validate(wrong, "d1", clock(), expected_ticker="NVDA")
+    assert not result.approved and result.repairable

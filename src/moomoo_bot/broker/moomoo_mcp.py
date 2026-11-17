@@ -12,14 +12,17 @@ the replacement for the OpenD daemon transport: no local gateway, no socket.
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from ..calendar import REGULAR_CLOSE, REGULAR_OPEN, SessionInfo
 from ..clock import UTC, now_et, now_utc
 from .mcp import MCPClient
 from .types import (
     AccountInfo,
+    Bar,
     BrokerError,
+    InstrumentInfo,
+    OrderBook,
     OrderRequest,
     OrderStatus,
     Position,
@@ -85,6 +88,18 @@ def _opt_num(value) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _instrument_type(row: dict) -> str:
+    """The snapshot's *_valid flags say what the symbol IS. Order matters: a
+    contract row is an option before it is anything else, and a fund row is an
+    ETF rather than an equity."""
+    for flag, kind in (("option_valid", "option"), ("trust_valid", "etf"),
+                       ("index_valid", "index"), ("wrt_valid", "warrant"),
+                       ("future_valid", "future"), ("equity_valid", "stock")):
+        if row.get(flag):
+            return kind
+    return "unknown"
 
 
 class MoomooMCPClient:
@@ -170,6 +185,118 @@ class MoomooMCPClient:
             volume=_num(row.get("volume")),
             timestamp=datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC),
             quote_type="unknown",  # gate 1/5 determine real-time vs delayed
+        )
+
+    def get_instrument_info(self, tickers: list[str]) -> list[InstrumentInfo]:
+        """Competition eligibility facts: market cap, security status, type.
+
+        A row without an exchange timestamp is dropped rather than given a
+        fabricated one — missing metadata must fail closed downstream.
+        """
+        if not tickers:
+            return []
+        data = self._call("quote_market_snapshot",
+                          {"code_list": [_us_code(t) for t in tickers]})
+        out = []
+        for row in data.get("snapshot_list") or []:
+            ts_ms = _opt_num(row.get("update_time"))
+            if not ts_ms:
+                log.warning("instrument snapshot for %s has no timestamp — skipped",
+                            row.get("code"))
+                continue
+            out.append(InstrumentInfo(
+                ticker=_plain_ticker(str(row.get("code") or "")),
+                instrument_type=_instrument_type(row),
+                market_cap=_num(row.get("total_market_val")),
+                sec_status=str(row.get("sec_status") or "UNKNOWN"),
+                suspended=bool(row.get("suspension")),
+                lot_size=int(_num(row.get("lot_size"), 1.0)) or 1,
+                timestamp=datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC),
+            ))
+        return out
+
+    # -- intraday bars (plan P1) --------------------------------------------------
+
+    KLINE_15M = 7
+    BAR_MINUTES = 15
+
+    def _bars_from_rows(self, rows: list[dict], ticker: str) -> list[Bar]:
+        """time_key is the bar END (verified live: a regular session's first
+        15-min bar is stamped 09:45 ET, its last 16:00 ET). A row without an
+        exchange timestamp or a usable close is dropped, never fabricated."""
+        now = now_utc()
+        by_end: dict[datetime, Bar] = {}
+        for row in rows:
+            ts_ms = _opt_num(row.get("time_key"))
+            close = _opt_num(row.get("close_price"))
+            if not ts_ms or close is None or close <= 0:
+                log.warning("kline row for %s missing time_key/close — skipped", ticker)
+                continue
+            end = datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC)
+            by_end[end] = Bar(
+                ticker=ticker,
+                start=end - timedelta(minutes=self.BAR_MINUTES),
+                end=end,
+                open=_num(row.get("open_price"), close),
+                high=_num(row.get("high_price"), close),
+                low=_num(row.get("low_price"), close),
+                close=close,
+                volume=_num(row.get("volume")),
+                turnover=_num(row.get("turnover")),
+                completed=end <= now,
+                period_minutes=self.BAR_MINUTES,
+            )
+        return [by_end[end] for end in sorted(by_end)]
+
+    def get_cur_bars(self, ticker: str, num: int = 30, *, autype: int = 1,
+                     extended_time: int = 0) -> list[Bar]:
+        data = self._call("quote_cur_kline", {
+            "symbol": _us_code(ticker), "num": max(1, min(int(num), 370)),
+            "ktype": self.KLINE_15M, "autype": int(autype),
+            "extended_time": int(extended_time),
+        })
+        return self._bars_from_rows(data.get("kline_list") or [], ticker)
+
+    def get_history_bars(self, ticker: str, *, end: date, start: date | None = None,
+                         num: int = 370, autype: int = 1,
+                         extended_time: int = 0) -> list[Bar]:
+        args = {
+            "symbol": _us_code(ticker), "end": end.isoformat(),
+            "num": max(1, min(int(num), 370)), "ktype": self.KLINE_15M,
+            "autype": int(autype), "extended_time": int(extended_time),
+        }
+        if start is not None:
+            args["start"] = start.isoformat()
+        data = self._call("quote_history_kline", args)
+        return self._bars_from_rows(data.get("kline_list") or [], ticker)
+
+    def get_order_book(self, ticker: str) -> OrderBook:
+        """Top of book across exchanges (US LV3 returns NASDAQ/ARCA separately).
+        Best bid = highest bid, best ask = lowest ask. Missing depth ⇒ None."""
+        data = self._call("quote_order_book", {"code": _us_code(ticker), "num": 1})
+        entries = data if isinstance(data, list) else [data]
+        bid: float | None = None
+        ask: float | None = None
+        ts_ms = 0.0
+        for entry in entries:
+            if _plain_ticker(str(entry.get("code") or "")) != ticker:
+                continue
+            for book in entry.get("books") or []:
+                bids = book.get("bid_list") or []
+                asks = book.get("ask_list") or []
+                if bids:
+                    price = _opt_num(bids[0].get("price"))
+                    if price is not None and price > 0:
+                        bid = price if bid is None else max(bid, price)
+                if asks:
+                    price = _opt_num(asks[0].get("price"))
+                    if price is not None and price > 0:
+                        ask = price if ask is None else min(ask, price)
+                ts_ms = max(ts_ms, _num(book.get("exchange_data_time_ms")))
+        return OrderBook(
+            ticker=ticker, bid=bid, ask=ask,
+            timestamp=(datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC)
+                       if ts_ms else now_utc()),
         )
 
     # -- orders ------------------------------------------------------------------

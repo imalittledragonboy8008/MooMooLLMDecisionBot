@@ -14,26 +14,75 @@ from datetime import datetime, timedelta
 from typing import Any, Protocol
 
 from .calendar import MarketCalendar
-from .clock import now_utc
+from .clock import UTC, now_utc, parse_utc
 from .config import ConfigSnapshot
 from .features import open_gap_pct
 from .store.retrieval import jaccard, shingles
+from .store.schemas import coerce_relevance
 from .store.store import EvidenceStore, Record
 
 log = logging.getLogger(__name__)
 
 HARD_EVENT_TYPES = frozenset({"filing", "earnings", "guidance", "halt", "corporate_action"})
 
+# -- safety-critical vocabulary (§12) ------------------------------------------
+# Closed, typed sets: cost demotion and lateness must never delay these.
+# Safety is never inferred from free text (titles, reasons, summaries).
+SAFETY_CRITICAL_EVENT_TYPES = frozenset({"halt", "corporate_action"})
+SAFETY_CRITICAL_KINDS = frozenset({
+    "gap",                     # gap alerts
+    "risk", "risk_advisory",   # risk-limit breaches and the exit they author
+    "kill",                    # kill-switch
+    "flatten",                 # forced reductions / closes
+    "reconciliation_anomaly",  # broker / account reconciliation anomalies
+})
+
+
+def is_safety_critical(trigger: dict[str, Any]) -> bool:
+    """Explicit marker first, then the typed vocabulary above. A hard event is
+    safety-critical only for halts and corporate actions — filings, earnings
+    and guidance stay discretionary and may be demoted."""
+    if trigger.get("safety_critical") is True:
+        return True
+    kind = trigger.get("kind")
+    if kind in SAFETY_CRITICAL_KINDS:
+        return True
+    return kind == "hard_event" and trigger.get("event_type") in SAFETY_CRITICAL_EVENT_TYPES
+
+
+def news_age_seconds(source: Record, now: datetime) -> tuple[float | None, str | None]:
+    """Age from event/published time (effective_at), falling back to system
+    receipt (recorded_at). Returns (age, problem); a problem means the
+    timestamps are unusable and the item must fail closed to slow processing.
+    """
+    for name in ("effective_at", "recorded_at"):
+        raw = getattr(source, name, None)
+        if raw is None:
+            continue
+        try:
+            ts = raw if isinstance(raw, datetime) else parse_utc(str(raw))
+            if ts.tzinfo is None:
+                continue  # naive: never guess a zone
+            age = (now - ts.astimezone(UTC)).total_seconds()
+        except (ValueError, TypeError, AttributeError):
+            continue
+        if age < 0:
+            return None, f"future_{name}"
+        return age, None
+    return None, "missing_or_invalid_timestamp"
+
 
 def priority_score(fields: dict[str, Any], source: str, novelty: float,
                    config: ConfigSnapshot) -> tuple[float, dict[str, float]]:
-    """§6.1 — importance is the LLM's; everything else is deterministic.
+    """§6.1 — the score calculation is deterministic after interpretation. The
+    model currently contributes relevance, importance, category, and
+    uncertainty; source reliability and novelty are deterministic controls.
     Components are returned so every trigger can log them."""
     w = config.get("priority.weights", {})
     cat_w = config.get("priority.category_weight", {})
     rel = config.get("priority.source_reliability", {})
     components = {
-        "relevance": w.get("w_relevance", 0.2) * (1.0 if fields.get("relevant") else 0.0),
+        "relevance": w.get("w_relevance", 0.2) * coerce_relevance(fields.get("relevant", 0.0)),
         "importance": w.get("w_importance", 0.3) * float(fields.get("importance", 0.0)),
         "category": w.get("w_category", 0.15) * cat_w.get(fields.get("category", "other"), 0.3),
         "source": w.get("w_source", 0.1) * rel.get(source, rel.get("unknown", 0.4)),
@@ -82,6 +131,7 @@ class TriggerEngine:
         self._floor = config.get("priority.priority_floor", 0.25)
         self._max_cycles = config.get("triggers.max_concurrent_cycles", 2)
         self._gap_pct = config.get("triggers.gap_alert_pct", 0.05)
+        self._news_max_age = config.get("triggers.news_max_age_seconds", 3600)
         self.demote_fast_lane = False  # S12 cost-governor hook (§12)
         self.control_state = None      # S14 operator control (kill blocks dequeue)
         self.on_activity: Callable[[], None] | None = None  # S14 liveness heartbeat hook
@@ -142,6 +192,7 @@ class TriggerEngine:
                 self._enqueue(ticker, "fast", {
                     "kind": "hard_event", "event_type": event_type,
                     "source_item_id": rec.id, "interpretation_id": None,
+                    "safety_critical": event_type in SAFETY_CRITICAL_EVENT_TYPES,
                 })
 
     def on_interpretation(self, rec: Record) -> None:
@@ -156,9 +207,11 @@ class TriggerEngine:
         cluster, novelty = self._assign(source)
         score, components = priority_score(p, p.get("source", source.payload.get("source", "unknown")),
                                            novelty, self._config)
+        safety_critical = source.payload.get("event_type") in SAFETY_CRITICAL_EVENT_TYPES
         trigger = {"kind": "interpretation", "interpretation_id": rec.id,
                    "source_item_id": source.id, "cluster_id": cluster.id,
-                   "priority": score, "components": components, "novelty": novelty}
+                   "priority": score, "components": components, "novelty": novelty,
+                   "safety_critical": safety_critical}
         ticker = p.get("ticker") or (source.payload.get("tickers") or [None])[0]
         if not ticker:
             return
@@ -172,7 +225,18 @@ class TriggerEngine:
                 return
             # no cycle left to join (done or restarted): route normally, a
             # late fraud reading of an 8-K must still fire
-        if score >= self._immediate and not self.demote_fast_lane:
+        # §6.2 lateness: ordinary news past its freshness age never gets
+        # fresh-news treatment, however high its novelty scores. Safety-critical
+        # events stay immediate regardless of age or cost demotion.
+        age, problem = news_age_seconds(source, self._now())
+        late = problem is not None or (age is not None and age > self._news_max_age)
+        if late and not safety_critical:
+            log.info("late news downgrade %s: age=%s max_age=%.0fs reason=%s — slow lane",
+                     source.id, "unknown" if age is None else f"{age:.0f}s",
+                     self._news_max_age, problem or "exceeds_max_age")
+        # safety-critical events ignore both cost demotion and lateness
+        immediate_ok = safety_critical or (not self.demote_fast_lane and not late)
+        if score >= self._immediate and immediate_ok:
             self._enqueue(ticker, "fast", trigger)
         elif score >= self._floor:
             self._buffer(ticker, trigger, cluster)
@@ -215,7 +279,8 @@ class TriggerEngine:
                 self._gap_alerted.add((ticker, day))
                 self._enqueue(ticker, "fast", {"kind": "gap", "gap_pct": gap,
                                                "source_item_id": None,
-                                               "interpretation_id": None})
+                                               "interpretation_id": None,
+                                               "safety_critical": True})
 
     def poll(self) -> None:
         now = self._now()
@@ -226,8 +291,8 @@ class TriggerEngine:
     # -- serialized queue (§6.4) ----------------------------------------------------
 
     def _enqueue(self, ticker: str, lane: str, trigger: dict) -> None:
-        if self.demote_fast_lane and lane == "fast":
-            lane = "slow"
+        if self.demote_fast_lane and lane == "fast" and not is_safety_critical(trigger):
+            lane = "slow"  # cost governor demotes discretionary news only (§12)
         target = self._queued.get(ticker) or self._running.get(ticker)
         if target is not None:
             # merge into the queued/running cycle's input set — never a second cycle

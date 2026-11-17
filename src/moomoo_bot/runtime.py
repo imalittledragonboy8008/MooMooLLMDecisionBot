@@ -1,0 +1,519 @@
+"""Asyncio runtime (plan P8) — the integration story.
+
+Every module wired here already existed; this file only connects them and keeps
+time. The loop body is a synchronous `tick()` so the whole integration is
+testable without asyncio, and the bar-replay harness drives the SAME steps over
+recorded bars: there is no second scoring/risk path that could drift.
+
+Order inside a tick is deliberate: state → news → bar close (rank → propose) →
+scheduled checks → risk exits → cycles → execution → liveness. Risk exits are
+evaluated before any cycle runs and are never gated by the entry pipeline, the
+event budget or operator pause (§9.4).
+
+Bar closes are DETECTED, not timed: `bar_boundary` floors the clock onto the
+session's bar grid and a boundary is processed once. A slow tick, a restart or a
+gateway outage therefore delays a bar close but never skips or double-counts it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import json
+import logging
+import os
+from collections.abc import Callable
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from .bars import BarRecorder
+from .baskets import BasketManager, resolve_baskets_path
+from .broker import BrokerError, BrokerSession, build_transport
+from .calendar import MarketCalendar
+from .clock import now_utc, to_et, to_utc_iso
+from .config import (
+    DEFAULT_CONFIG_PATH,
+    DEFAULT_SECRETS_PATH,
+    ConfigManager,
+    ConfigSnapshot,
+    Secrets,
+)
+from .correlation import CorrelationEngine, cluster_factors
+from .execution import ExecutionEngine
+from .features import FeatureEngine, IntradayFeatures
+from .feeds import FeedRunner, build_connectors, default_http_get
+from .interpret import BudgetLedger, InterpretationWorker, QcaClient, UnconfiguredTransport
+from .laya import Laya
+from .measurement import VirtualBook, generate_digest, render_digest
+from .operator import ControlState, OperatorControls, TelegramNotifier, TelegramTransport
+from .orchestrator import EntryPipeline, Orchestrator
+from .portfolio import PortfolioState
+from .ranking import Leaderboard
+from .risk import RiskEngine
+from .scoring.news import NewsVelocity
+from .store.store import EvidenceStore
+from .triggers import TriggerEngine
+from .validation import ProposalValidator
+
+log = logging.getLogger(__name__)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+class InstanceLockError(RuntimeError):
+    pass
+
+
+@contextlib.contextmanager
+def single_instance_lock(store_path: str | Path):
+    """§17.1: one order-submitting process per store. The lock is held by the
+    OS, so even kill -9 releases it — a crashed run never strands a lock file."""
+    lock_path = Path(str(store_path) + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(lock_path, "a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        raise InstanceLockError(
+            f"another moomoo-bot instance holds {lock_path} — only one "
+            "order-submitting process may run per store") from exc
+    try:
+        yield lock_path
+    finally:
+        handle.close()
+
+
+def resolve_store_path(config_path: str | Path, store_path: str | Path | None = None) -> Path:
+    if store_path:
+        return Path(store_path)
+    cfg = ConfigManager(config_path).current()
+    return REPO_ROOT / cfg.get("store.path", "data/evidence.sqlite3")
+
+
+class LiveConfig:
+    """Forwards reads to the hot-reloaded manager, so per-call readers (bars,
+    ranking, correlation, sizing, event budget) see an edit on the next bar.
+    Parts that cache values at construction keep their build-time snapshot —
+    rebuilding them mid-session would drop the MOO queue and blocked tickers."""
+
+    def __init__(self, manager: ConfigManager):
+        self._manager = manager
+
+    def current(self) -> ConfigSnapshot:
+        return self._manager.current()
+
+    def get(self, dotted_key: str, default: Any = None) -> Any:
+        return self.current().get(dotted_key, default)
+
+    def as_dict(self) -> dict[str, Any]:
+        return self.current().as_dict()
+
+    @property
+    def hash(self) -> str:
+        return self.current().hash
+
+    @property
+    def values(self) -> dict[str, Any]:
+        return self.current().values
+
+
+def bar_boundary(now: datetime, calendar: MarketCalendar, minutes: int) -> datetime | None:
+    """The latest COMPLETED bar end at or before `now`, or None when no bar of
+    this session has closed yet (pre-open, holiday, weekend). After the close it
+    stays pinned to the closing bar, so the last bar is processed exactly once."""
+    et = to_et(now)
+    info = calendar.session(et.date())
+    open_dt, close_dt = info.open_dt(), info.close_dt()
+    if open_dt is None or close_dt is None or et < open_dt:
+        return None
+    step = timedelta(minutes=max(1, int(minutes)))
+    count = int((et - open_dt) // step)
+    if count < 1:
+        return None  # the open itself is not a bar end
+    return min(open_dt + count * step, close_dt)
+
+
+class Runtime:
+    def __init__(self, store: EvidenceStore, config: Any, session: BrokerSession, *,
+                 calendar: MarketCalendar | None = None,
+                 baskets: BasketManager | None = None,
+                 client: QcaClient | None = None,
+                 notifier: TelegramNotifier | None = None,
+                 telegram: TelegramTransport | None = None,
+                 secrets: Secrets | None = None,
+                 connectors: dict[str, object] | None = None,
+                 laya: Laya | None = None,
+                 now: Callable[[], datetime] = now_utc,
+                 alert: Callable[[str], None] | None = None,
+                 operator_confirm: Callable[..., str | None] | None = None,
+                 http_get: Callable[..., bytes] = default_http_get):
+        self._now = now
+        self.store = store
+        self.session = session
+        self.config = LiveConfig(config) if isinstance(config, ConfigManager) else config
+        cfg = self.config
+        self.calendar = calendar or MarketCalendar()
+        self.baskets = baskets or BasketManager(resolve_baskets_path(cfg))
+        self.notifier = notifier or TelegramNotifier(cfg, now=now)
+        self._telegram = telegram
+        self._telegram_primed = telegram is None
+        self._alert = alert or (lambda message: self.notifier.notify(message, "alert"))
+        # every ranked basket name needs a quote and instrument facts, not just
+        # the five-name research universe — otherwise it fails eligibility closed
+        self.tickers = sorted(set(cfg.get("universe.tickers", []))
+                              | set(self.baskets.current().tickers()))
+
+        self.portfolio = PortfolioState(
+            session, store, tickers=self.tickers,
+            stale_seconds=float(cfg.get("state.state_stale_seconds", 60)),
+            calendar=self.calendar, now=now, alert=self._alert)
+        self.recorder = BarRecorder(store, session, cfg, self.calendar, now=now)
+        self.triggers = TriggerEngine(store, cfg, self.calendar, now=now)
+        self.pipeline = EntryPipeline(store, cfg, self.baskets, self.portfolio,
+                                      self.triggers, self.calendar, now=now,
+                                      alert=self._alert)
+        self.validator = ProposalValidator(
+            store, cfg, self.portfolio, self.calendar, now=now,
+            extra_factors=lambda: cluster_factors(store, self.config, self.baskets),
+            entry_gate=self.pipeline.entry_block_reason)
+        self.execution = ExecutionEngine(
+            store, session, self.portfolio, self.validator, self.calendar, cfg,
+            now=now, alert=self._alert, operator_confirm=operator_confirm)
+        self.execution.on_reconciliation_anomaly = lambda ticker, reason: self.triggers.request_cycle(
+            ticker, {"kind": "reconciliation_anomaly", "reason": reason,
+                     "safety_critical": True}, lane="fast")
+        self.client = client or QcaClient(UnconfiguredTransport(), BudgetLedger(cfg, now=now))
+        self.risk = RiskEngine(store, cfg, self.portfolio, self.calendar, self.execution,
+                               client=self.client, trigger_engine=self.triggers,
+                               now=now, alert=self._alert)
+        self.laya = laya or Laya(cfg)
+        self.news = NewsVelocity(store, cfg, now=now, risk_sink=self.risk)
+        self.features = IntradayFeatures(cfg, self.recorder, now=now)
+        self.correlation = CorrelationEngine(store, cfg, self.baskets, self.recorder, now=now)
+        self.leaderboard = Leaderboard(store, cfg, self.baskets, self.recorder,
+                                       self.features, self.news, now=now, alert=self._alert)
+        self.orchestrator = Orchestrator(
+            store, cfg, self.client, self.portfolio, self.validator, self.execution,
+            self.calendar, trigger_engine=self.triggers, now=now, alert=self._alert)
+        self.controls = OperatorControls(
+            store, cfg, self.portfolio, self.execution, self.validator, self.calendar,
+            control_state=ControlState(), trigger_engine=self.triggers,
+            notifier=self.notifier, now=now)
+        self.control_state = self.controls.control_state
+        self.feeds = FeedRunner(
+            store, build_connectors(cfg, secrets or Secrets()) if connectors is None
+            else connectors, now=now)
+        self.worker = InterpretationWorker(cfg, self.client, store, http_get=http_get,
+                                           now=now, laya=self.laya)
+        self.daily = FeatureEngine(cfg, self.calendar, store, now=now)
+
+        self.started = False
+        self._last_bar: datetime | None = None
+        self._last_feed_poll: datetime | None = None
+        self._gap_day: date | None = None
+        self._feature_day: date | None = None
+
+    # -- lifecycle ---------------------------------------------------------------
+
+    def start(self) -> dict[str, Any]:
+        """Connect, reconcile intents, backfill kline history. The order gate
+        stays locked until recover() completes (invariant 9)."""
+        acc_id = self.config.get("broker.paper_acc_id")
+        if not acc_id:
+            raise BrokerError("broker.paper_acc_id is unset — refusing to start "
+                              "without a pinned paper account")
+        self.session.connect()
+        self.portfolio.refresh()
+        recovery = self.execution.recover()
+        backfill = self.recorder.backfill(self.tickers)
+        self.started = True
+        self.notifier.notify(
+            f"runtime started on paper account {acc_id}: "
+            f"{len(recovery['matched'])} orders reconciled, "
+            f"{len(recovery['ambiguous'])} ambiguous, "
+            f"{sum(backfill.values())} historical bars backfilled", "control")
+        return {"paper_acc_id": acc_id, "recovery": recovery, "backfill": backfill}
+
+    def close(self) -> None:
+        self.session.close()
+        self.store.close()
+
+    # -- steps -------------------------------------------------------------------
+
+    def poll_feeds(self, *, now: datetime | None = None) -> dict[str, int]:
+        """Poll connectors, then run each unprocessed item through the SAME
+        laya → interpretation → trigger path the live loop uses. An item that
+        already has an extraction record is never re-processed, so a restart
+        neither duplicates evidence nor re-fires its trigger."""
+        now = now or self._now()
+        appended = self.feeds.poll_once()
+        self._last_feed_poll = now
+        limit = int(self.config.get("runtime.feed_scan_limit", 200))
+        pending = [rec for rec in reversed(self.store.query(type="feed_item", limit=limit))
+                   if self.store.latest("extraction", subject=rec.id) is None]
+        interpreted = 0
+        for rec in pending:
+            self.triggers.on_feed_item(rec)
+            self.laya.process(self.store, rec)
+            iid = self.worker.interpret_item(rec)
+            if iid is None:
+                continue
+            interp = self.store.get(iid)
+            if interp is not None:
+                self.triggers.on_interpretation(interp)
+                interpreted += 1
+        return {"appended": appended, "processed": len(pending), "interpreted": interpreted}
+
+    def spreads(self) -> dict[str, float | None]:
+        """Top-of-book spread per name. An unavailable book is None (unknown),
+        never 0 — the eligibility gate must not read a missing quote as free."""
+        out: dict[str, float | None] = {}
+        for ticker in self.tickers:
+            try:
+                out[ticker] = self.session.get_order_book(ticker).spread_bps
+            except BrokerError as exc:
+                log.warning("order book unavailable for %s: %s", ticker, exc)
+                out[ticker] = None
+        return out
+
+    def bar_close(self, *, now: datetime | None = None) -> dict[str, Any]:
+        """One completed bar: record klines → recompute clusters → rank → propose.
+        Ranking reads only completed bars; the pipeline refuses a forming one."""
+        now = now or self._now()
+        snapshot = self.portfolio.snapshot()
+        written = self.recorder.sweep(self.tickers, now=now)
+        correlation = self.correlation.refresh(self.tickers, now=now)
+        rows = self.leaderboard.refresh(now=now, snapshot=snapshot, spreads=self.spreads(),
+                                        clusters=correlation.clusters)
+        fired = self.pipeline.on_bar_close(now=now)
+        boundary = bar_boundary(now, self.calendar, self.recorder.period_minutes)
+        out: dict[str, Any] = {
+            "bar_end": to_utc_iso(boundary) if boundary else None,
+            "new_bars": {t: len(b) for t, b in written.items()},
+            "rows": len(rows),
+            "eligible": sum(1 for r in rows if r.eligible),
+            "entry_ready": [r.ticker for r in rows if r.entry_ready],
+            "clusters": dict(correlation.clusters),
+            "degraded": list(correlation.degraded),
+            "proposals": fired,
+        }
+        info = self.calendar.session(to_et(now).date())
+        close_dt = info.close_dt()
+        if close_dt is not None and boundary == close_dt:
+            out["daily_features"] = self.snapshot_daily_features(snapshot)
+        return out
+
+    def snapshot_daily_features(self, snapshot: Any) -> list[str]:
+        """Daily feature snapshots at the session close: the equity curve and
+        exposure accounting that measurement/digest read are written here."""
+        if snapshot is None:
+            return []
+        day = to_et(self._now()).date()
+        if self._feature_day == day:
+            return []
+        self._feature_day = day
+        return [self.daily.compute(ticker, snapshot) for ticker in self.tickers]
+
+    def run_cycles(self) -> list[str]:
+        cap = int(self.config.get("runtime.max_cycles_per_tick", 8))
+        ran: list[str] = []
+        for _ in range(max(1, cap)):
+            cycle = self.triggers.dequeue()
+            if cycle is None:
+                break
+            self.orchestrator.run(cycle)
+            ran.append(cycle.cycle_id)
+        return ran
+
+    def maybe_emit_digest(self, *, now: datetime | None = None) -> str | None:
+        """Weekly digest (§16.5): after the close on the configured weekday,
+        written to a repo file and Telegram. The stored digest record makes it
+        exactly-once per date, even across restarts."""
+        now = now or self._now()
+        et = to_et(now)
+        if et.isoweekday() != int(self.config.get("measurement.digest_weekday", 5)):
+            return None
+        if not self.calendar.is_trading_day(et.date()):
+            return None
+        close_dt = self.calendar.session(et.date()).close_dt()
+        if close_dt is None or et < close_dt:
+            return None
+        day_iso = et.date().isoformat()
+        if self.store.latest("digest", subject=day_iso) is not None:
+            return None
+        cfg = self.config.current() if hasattr(self.config, "current") else self.config
+        start = et.date() - timedelta(days=et.isoweekday() - 1)  # Monday of this week
+        control = VirtualBook(self.store, cfg, self.calendar, now=self._now)
+        spy = (VirtualBook(self.store, cfg, self.calendar, tickers=["SPY"], now=self._now)
+               if cfg.get("measurement.control_spy_arm", True) else None)
+        digest = generate_digest(self.store, cfg, self.calendar, control=control, spy=spy,
+                                 start=start, end=et.date(), now=self._now)
+        text = render_digest(digest)
+        directory = Path(cfg.get("measurement.digest_dir", "data/digests"))
+        if not directory.is_absolute():
+            directory = REPO_ROOT / directory
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"digest-{day_iso}.txt"
+        path.write_text(text, encoding="utf-8")
+        self.store.append("digest", digest, producer="measurement", subject=day_iso,
+                          effective_at=now)
+        self.notifier.notify(text, "digest")
+        return str(path)
+
+    def poll_operator_commands(self) -> list[str]:
+        """Telegram operator commands (§13). Runs even when the gateway is
+        down — kill/flatten must never depend on broker reachability."""
+        if self._telegram is None:
+            return []
+        if not self._telegram_primed:
+            self._telegram.drain()  # stale offline commands never fire on restart
+            self._telegram_primed = True
+            return []
+        handled: list[str] = []
+        for command, arg in self._telegram.poll_commands():
+            if command == "pause":
+                variant = arg or "stop_entries"
+                if variant not in ("stop_entries", "cancel_orders", "flatten"):
+                    self.notifier.notify(
+                        "usage: /pause [stop_entries|cancel_orders|flatten]", "control")
+                    continue
+                self.controls.pause(variant)
+            elif command == "resume":
+                self.controls.resume()
+            elif command == "flatten":
+                self.controls.flatten()
+            elif command == "kill":
+                self.controls.kill()
+            else:
+                self.notifier.notify(
+                    f"unknown command /{command} — try /pause /resume /flatten /kill",
+                    "control")
+                continue
+            handled.append(command)
+        return handled
+
+    def tick(self, *, now: datetime | None = None) -> dict[str, Any]:
+        now = now or self._now()
+        report: dict[str, Any] = {"as_of": to_utc_iso(now)}
+        report["operator_commands"] = self.poll_operator_commands()
+        snapshot = self.portfolio.refresh()
+        report["state_fresh"] = self.portfolio.is_fresh()
+        if snapshot is None:
+            report["skipped"] = "no portfolio snapshot — gateway down"
+            return report
+        day = self.calendar.trading_session_date(now)
+        if self._gap_day != day and self.calendar.is_regular_session(now):
+            self._gap_day = day
+            self.triggers.check_gaps(self.tickers)
+        if self._feed_due(now):
+            report["feeds"] = self.poll_feeds(now=now)
+        self.triggers.poll()
+        boundary = bar_boundary(now, self.calendar, self.recorder.period_minutes)
+        if boundary is not None and (self._last_bar is None or boundary > self._last_bar):
+            report["bar_close"] = self.bar_close(now=now)
+            self._last_bar = boundary
+        report["reviews"] = self.orchestrator.scheduled_reviews_due()
+        report["risk"] = self.risk.evaluate()
+        report["cycles"] = self.run_cycles()
+        report["orders"] = self.execution.drain()
+        self.execution.poll_orders()
+        report["moo_exits"] = self.execution.submit_moo_exits()
+        report["digest"] = self.maybe_emit_digest(now=now)
+        report["liveness_alert"] = self.controls.check_liveness()
+        return report
+
+    def _feed_due(self, now: datetime) -> bool:
+        interval = float(self.config.get("feeds.poll_interval_seconds", 60))
+        return (self._last_feed_poll is None
+                or (now - self._last_feed_poll).total_seconds() >= interval)
+
+    # -- supervised loop -----------------------------------------------------------
+
+    async def run(self, *, stop: asyncio.Event | None = None,
+                  tick_seconds: float | None = None) -> None:
+        interval = float(tick_seconds if tick_seconds is not None
+                         else self.config.get("runtime.tick_seconds", 15))
+        stop = stop if stop is not None else asyncio.Event()
+        self.start()
+        while not stop.is_set():
+            try:
+                self.tick()
+            except Exception as exc:  # one bad tick must not end the supervised run
+                log.exception("runtime tick failed")
+                self._alert(f"runtime tick failed: {exc}")
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=interval)
+            except asyncio.TimeoutError:
+                pass
+
+
+def build_live(*, config_path: str | Path = DEFAULT_CONFIG_PATH,
+               secrets_path: str | Path = DEFAULT_SECRETS_PATH,
+               store_path: str | Path | None = None) -> Runtime:
+    """Live wiring: moomoo MCP proxy transport scoped to the pinned paper account."""
+    manager = ConfigManager(config_path)
+    cfg = manager.current()
+    secrets = Secrets(secrets_path)
+    session = BrokerSession(
+        build_transport(cfg, secrets),
+        backoff_seconds=cfg.get("broker.reconnect_backoff_seconds"))
+    notifier = None
+    telegram = None
+    if cfg.get("notifications.telegram_enabled", False):
+        token = secrets.get("telegram.bot_token")
+        chat_id = secrets.get("telegram.chat_id")
+        if token and chat_id:
+            telegram = TelegramTransport(token, chat_id)
+            notifier = TelegramNotifier(cfg, send=telegram.send)
+        else:
+            log.warning("notifications.telegram_enabled but telegram.bot_token/"
+                        "chat_id missing from secrets — notifications log only")
+    path = resolve_store_path(config_path, store_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return Runtime(EvidenceStore(path), manager, session,
+                   notifier=notifier, telegram=telegram, secrets=secrets)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="moomoo-bot supervised paper runtime")
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
+    parser.add_argument("--secrets", default=str(DEFAULT_SECRETS_PATH))
+    parser.add_argument("--store", default=None)
+    parser.add_argument("--once", action="store_true", help="start, run one tick, print the report")
+    parser.add_argument("--tick-seconds", type=float, default=None)
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+    runtime = None
+    try:
+        with single_instance_lock(resolve_store_path(args.config, args.store)):
+            runtime = build_live(config_path=args.config, secrets_path=args.secrets,
+                                 store_path=args.store)
+            if args.once:
+                started = runtime.start()
+                report = runtime.tick()
+                print(json.dumps({"start": started, "tick": report}, indent=2, default=str))
+                return 0
+            asyncio.run(runtime.run(tick_seconds=args.tick_seconds))
+    except InstanceLockError as exc:
+        log.error("%s", exc)
+        return 1
+    except KeyboardInterrupt:
+        log.info("interrupted — shutting down")
+    finally:
+        if runtime is not None:
+            runtime.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

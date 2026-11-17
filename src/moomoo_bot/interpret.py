@@ -19,11 +19,11 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Protocol
 
-from .clock import now_utc
+from .clock import now_utc, parse_utc
 from .config import ConfigSnapshot
 from .feeds import default_http_get
 from .laya import Laya
-from .store.schemas import Interpretation, SchemaError
+from .store.schemas import Interpretation, SchemaError, coerce_relevance
 from .store.store import EvidenceStore, Record
 
 log = logging.getLogger(__name__)
@@ -173,13 +173,20 @@ def _merge_units(units: list[tuple[int, int, str]], idx: int, text: str) -> dict
 
 def reduce_chunks(results: list[dict[str, Any]], chunks: list[dict[str, Any]]) -> dict[str, Any]:
     """Deterministic merge of per-chunk interpretations into one record.
-    Same inputs ⇒ same output; supporting_evidence cites chunk offsets."""
+    Same inputs ⇒ same output; supporting_evidence cites chunk offsets.
+
+    Aggregation rules: relevance is the MAXIMUM valid chunk relevance (the
+    strongest chunk's reading survives; over legacy bools this is exactly the
+    previous `any()`), and event_time is the EARLIEST valid chunk event_time
+    (all chunks describe one item, so the first reported time wins; ties keep
+    chunk order). Unparseable event_times are skipped, never guessed.
+    """
     active = [(c, r) for c, r in zip(chunks, results) if not r.get("abstain")]
     if not active:
-        return {"abstain": True, "relevant": False, "sentiment": "neutral",
+        return {"abstain": True, "relevant": 0.0, "sentiment": "neutral",
                 "category": "other", "thesis_impact": "no_effect", "importance": 0.0,
                 "uncertainty": 1.0, "supporting_evidence": [], "chunk_offsets": [],
-                "reasoning_summary": "all chunks abstained"}
+                "event_time": None, "reasoning_summary": "all chunks abstained"}
     sentiments: dict[str, int] = {}
     for _, r in active:
         sentiments[r["sentiment"]] = sentiments.get(r["sentiment"], 0) + 1
@@ -197,9 +204,21 @@ def reduce_chunks(results: list[dict[str, Any]], chunks: list[dict[str, Any]]) -
         evidence.extend(quotes)
         offsets.append({"chunk": c["chunk"], "start": c["start"], "end": c["end"],
                         "quotes": quotes})
+    event_time: str | None = None
+    earliest: datetime | None = None
+    for _, r in active:
+        raw = r.get("event_time")
+        if not raw:
+            continue
+        try:
+            parsed = parse_utc(raw)
+        except (ValueError, TypeError):
+            continue
+        if earliest is None or parsed < earliest:
+            earliest, event_time = parsed, raw
     return {
         "abstain": False,
-        "relevant": any(r["relevant"] for _, r in active),
+        "relevant": max(coerce_relevance(r["relevant"]) for _, r in active),
         "sentiment": sentiment,
         "category": best[1]["category"],
         "thesis_impact": impact,
@@ -207,6 +226,7 @@ def reduce_chunks(results: list[dict[str, Any]], chunks: list[dict[str, Any]]) -
         "uncertainty": max(r["uncertainty"] for _, r in active),
         "supporting_evidence": evidence,
         "chunk_offsets": offsets,
+        "event_time": event_time,
         "reasoning_summary": " ".join(r["reasoning_summary"] for _, r in active),
     }
 
@@ -386,14 +406,14 @@ class InterpretationWorker:
                                extraction_id: str, source: str, batch_id: str | None,
                                tokens: int, *, chunk_offsets: list[dict] | None = None) -> str:
         interp = Interpretation(
-            ticker=ticker, relevant=bool(fields["relevant"]), sentiment=fields["sentiment"],
+            ticker=ticker, relevant=fields["relevant"], sentiment=fields["sentiment"],
             category=fields["category"], thesis_impact=fields["thesis_impact"],
             importance=float(fields["importance"]),
             supporting_evidence=list(fields.get("supporting_evidence", [])),
             uncertainty=float(fields["uncertainty"]), abstain=bool(fields["abstain"]),
             reasoning_summary=str(fields.get("reasoning_summary", "")),
             source_item_id=source_item_id, extraction_id=extraction_id,
-            chunk_offsets=chunk_offsets,
+            chunk_offsets=chunk_offsets, event_time=fields.get("event_time"),
         )
         payload = interp.to_payload()
         payload.update({"source": source, "token_usage": tokens})
@@ -412,9 +432,9 @@ class InterpretationWorker:
         log.warning("interpretation abstain for %s: %s", rec.id, reason)
         p = rec.payload
         tickers = p.get("tickers") or []
-        fields = {"relevant": False, "sentiment": "neutral", "category": "other",
+        fields = {"relevant": 0.0, "sentiment": "neutral", "category": "other",
                   "thesis_impact": "no_effect", "importance": 0.0, "uncertainty": 1.0,
-                  "abstain": True, "supporting_evidence": [],
+                  "abstain": True, "supporting_evidence": [], "event_time": None,
                   "reasoning_summary": f"abstained: {reason}"}
         return self._append_interpretation(
             fields, tickers[0] if tickers else "", source_item_id or rec.id,
@@ -426,7 +446,8 @@ def _coerce_interpretation(raw: Any, ticker: str) -> tuple[dict, str | None]:
         return {}, "output is not an object"
     fields = {k: raw.get(k) for k in (
         "relevant", "sentiment", "category", "thesis_impact", "importance",
-        "supporting_evidence", "uncertainty", "abstain", "reasoning_summary")}
+        "supporting_evidence", "uncertainty", "abstain", "reasoning_summary",
+        "event_time")}
     if fields["supporting_evidence"] is None:
         fields["supporting_evidence"] = []
     if fields["reasoning_summary"] is None:

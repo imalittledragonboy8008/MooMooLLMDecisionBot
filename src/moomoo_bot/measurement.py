@@ -50,8 +50,10 @@ class VirtualBook:
         self._now = now
         self._tickers = list(tickers if tickers is not None
                              else config.get("universe.tickers", []))
+        # the competition's $100k virtual stake; the control arm starts here and
+        # is never topped up — there is no reset or revival of the bankroll
         self._capital = float(capital if capital is not None
-                              else config.get("universe.capital", 10000))
+                              else config.get("universe.capital", 100_000))
         self._shares: dict[str, float] = {}
         self._cash = self._capital
         self._start_date: date | None = None

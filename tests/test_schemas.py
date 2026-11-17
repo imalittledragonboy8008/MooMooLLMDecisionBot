@@ -40,6 +40,45 @@ def test_interpretation_valid_and_invalid():
         interp(thesis_impact="maybe").validate()
 
 
+def test_relevance_is_continuous_in_unit_interval():
+    for value in (0.0, 0.25, 0.42, 1.0):
+        i = interp(relevant=value)
+        i.validate()
+        assert i.relevant == value
+        assert isinstance(i.to_payload()["relevant"], float)
+    assert not isinstance(interp(relevant=0.42).relevant, bool)
+
+
+def test_legacy_boolean_relevance_reads_as_unit_float():
+    # records written before relevance became continuous stored a bool
+    assert interp(relevant=True).relevant == 1.0
+    assert interp(relevant=False).relevant == 0.0
+    assert interp(relevant=True).to_payload()["relevant"] == 1.0
+    assert interp(relevant=False).to_payload()["relevant"] == 0.0
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"),
+                                 -0.01, 1.01, 2, "0.5", None, [0.5]])
+def test_invalid_relevance_is_rejected(bad):
+    with pytest.raises(SchemaError):
+        interp(relevant=bad)
+
+
+def test_event_time_is_optional_iso8601_and_separate_from_receipt():
+    assert interp().event_time is None
+    i = interp(event_time="2026-11-16T14:30:00Z")
+    i.validate()
+    assert i.to_payload()["event_time"] == "2026-11-16T14:30:00Z"
+    # an offset is accepted and normalised by the clock, never guessed
+    interp(event_time="2026-11-16T09:30:00-05:00").validate()
+
+
+@pytest.mark.parametrize("bad", ["2026-11-16T14:30:00", "not-a-time", "", 1700000000])
+def test_invalid_event_time_is_rejected(bad):
+    with pytest.raises(SchemaError):
+        interp(event_time=bad).validate()
+
+
 def test_proposal_target_weight_bounds():
     p = Proposal(action="buy", ticker="NVDA", target_weight=0.2, thesis="t",
                  thesis_evidence_ids=["e1"], invalidation="i", horizon="weeks",

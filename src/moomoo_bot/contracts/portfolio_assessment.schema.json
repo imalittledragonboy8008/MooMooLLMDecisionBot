@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "moomoo-bot/portfolio_assessment",
+  "title": "Portfolio-manager threshold assessment (§9.5)",
+  "description": "Advisory only: the PM may request an investigation cycle for a candidate ticker, never cancel or reverse a deterministic risk action. ticker must be one of candidate_tickers (checked by the application); 'portfolio' is valid only for a no-investigate answer.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["ticker", "investigate", "risk_level", "reason", "trigger_type", "evidence_ids", "abstain", "abstain_reason"],
+  "properties": {
+    "ticker": {"type": "string", "minLength": 1},
+    "investigate": {"type": "boolean"},
+    "risk_level": {"type": "number", "minimum": 0, "maximum": 1},
+    "reason": {"type": "string", "minLength": 1},
+    "trigger_type": {"enum": ["drawdown", "day_pnl_up", "day_pnl_down"]},
+    "evidence_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "abstain": {"type": "boolean"},
+    "abstain_reason": {"type": ["string", "null"]}
+  }
+}

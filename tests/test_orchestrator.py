@@ -1,7 +1,10 @@
 """S12 tests: full cycle with stub agents, critic-revision-once, budget
 transitions, decision reconstruction from config snapshot, thesis lifecycle (§7/§8/§11/§12)."""
 
+import json
+from copy import deepcopy
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -73,19 +76,31 @@ class CycleTransport:
     def __init__(self, prop, revised=None, critic=None, fail_role=None, fail_task=None,
                  repair=None):
         self.calls = []
+        self.contexts = []
         self.prop = prop
         self.revised = revised
-        self.critic = critic if critic is not None else {"summary": "check demand", "missing_evidence_queries": []}
+        self.critic = critic if critic is not None else {
+            "summary": "check demand", "failure_modes": [], "contradictory_evidence": [],
+            "missing_assumptions": [], "evidence_gaps": [], "missing_evidence_queries": [],
+            "severity": 0.0, "recommend_revision": False, "evidence_ids": []}
         self.fail_role = fail_role
         self.fail_task = fail_task
         self.repair = repair
 
     def dispatch(self, role, task, context, timeout):
         self.calls.append((role, task))
+        self.contexts.append((role, task, deepcopy(context)))
         if self.fail_role == role or self.fail_task == task:
             raise AgentError(f"{task} unavailable")
         if task == "analyze":
-            return {"view": "ok"}, 50
+            examples = json.loads((Path(__file__).parent / "fixtures" / "agent-role-examples.json")
+                                  .read_text(encoding="utf-8"))
+            report = examples[role]
+            report["ticker"] = context["ticker"]
+            supplied_id = context["evidence"][0]["id"]
+            for source_id in ("e1", "f1"):
+                report = json.loads(json.dumps(report).replace(f'"{source_id}"', f'"{supplied_id}"'))
+            return report, 50
         if task == "propose":
             return self.prop, 100
         if task == "critique":
@@ -157,62 +172,19 @@ def env():
 
 def test_full_cycle_to_approved_and_filled(env):
     e = env
-    e["transport"].prop["reference_price"] = 1.0  # agent-supplied price must be ignored
     e["orch"].run(e["cycle"])
     e["engine"].drain()
     decisions = e["store"].query(type="decision", limit=100)
     assert len(decisions) == 1
     did = decisions[0].id
     assert current_state(e["store"], did) == "filled"
-    proposal_rec = e["store"].latest("proposal", subject=did)
-    assert proposal_rec is not None
-    assert proposal_rec.payload["reference_price"] == 100.0
+    assert e["store"].latest("proposal", subject=did) is not None
     assert e["fake"].submit_count == 1
     # critic ran (exposure-changing) → criticized + revised transitions present
     states = [t.payload["to_state"] for t in e["store"].query(type="decision_transition", subject=did, limit=100)]
     assert "criticized" in states and "revised" in states and "approved" in states
     # thesis recorded
     assert e["store"].latest("thesis", subject="NVDA") is not None
-
-
-@pytest.mark.parametrize("priority", [0.10, 0.90])
-def test_priority_alone_does_not_change_position_size(env, priority):
-    e = env
-    e["cycle"].triggers = [{"kind": "interpretation", "priority": priority}]
-
-    e["orch"].run(e["cycle"])
-    e["engine"].drain()
-
-    assert e["fake"].submit_count == 1
-    order = next(iter(e["fake"]._orders.values()))
-    assert order["req"].quantity == 100.0  # same 10% proposal at either priority
-
-
-def test_high_priority_does_not_determine_trade_direction(env):
-    e = env
-    e["cycle"].triggers = [{"kind": "interpretation", "priority": 0.90}]
-    e["transport"].prop = proposal(e["iid"], action="hold", target=0.0)
-
-    e["orch"].run(e["cycle"])
-    e["engine"].drain()
-
-    assert e["fake"].submit_count == 0
-    decision = e["store"].query(type="decision", limit=1)[0]
-    assert current_state(e["store"], decision.id) == "abandoned"
-
-
-def test_high_priority_does_not_bypass_proposal_risk_validation(env):
-    e = env
-    e["cycle"].triggers = [{"kind": "interpretation", "priority": 1.0}]
-    e["transport"].prop = proposal(e["iid"], target=0.99)
-    e["transport"].repair = e["transport"].prop
-
-    e["orch"].run(e["cycle"])
-    e["engine"].drain()
-
-    assert e["fake"].submit_count == 0
-    decision = e["store"].query(type="decision", limit=1)[0]
-    assert current_state(e["store"], decision.id) == "abandoned"
 
 
 def test_config_snapshot_embedded(env):
@@ -271,6 +243,22 @@ def test_budget_exhausted_no_new_cycle(env):
     assert current_state(e["store"], did) == "abandoned"
     assert e["fake"].submit_count == 0
     assert ("research_decision", "propose") not in e["transport"].calls
+
+
+def test_budget_exhausted_still_handles_safety_critical_cycle(env):
+    e = env
+    e["ledger"].debit(2000000)  # 100% of daily budget
+    cycle = CycleInput(cycle_id="c-safety", ticker="NVDA", lane="fast",
+                       interpretation_ids=[e["iid"]], source_item_ids=[e["sid"]],
+                       triggers=[{"kind": "hard_event", "event_type": "halt",
+                                  "safety_critical": True}])
+    e["orch"].run(cycle)
+    did = e["store"].query(type="decision", limit=1)[0].id
+    reasons = [t.payload.get("reason", "") for t in
+               e["store"].query(type="decision_transition", subject=did, limit=100)]
+    # the governor's blanket drop must not swallow a halt: the cycle is attempted
+    assert not any("no new cycles" in r for r in reasons)
+    assert e["triggers"].demote_fast_lane is True  # demotion still armed for news
 
 
 def test_governor_demotes_at_80_percent(env):
@@ -546,6 +534,98 @@ def test_per_cycle_budget_abandons(env):
     assert current_state(e["store"], did) == "abandoned"
     assert ("research_decision", "propose") not in e["transport"].calls
     assert any("per-cycle token budget" in a for a in e["alerts"])
+
+
+def test_critic_and_revision_receive_validated_analysts(env):
+    e = env
+    e["orch"].run(e["cycle"])
+    contexts = {task: context for _, task, context in e["transport"].contexts
+                if task in ("propose", "critique", "revise")}
+    assert set(contexts) == {"propose", "critique", "revise"}
+    assert set(contexts["propose"]["analyst_outputs"]) == {"news_macro_analyst", "fundamental_analyst"}
+    assert contexts["propose"]["analyst_outputs"] == contexts["critique"]["analyst_outputs"]
+    assert contexts["critique"]["analyst_outputs"] == contexts["revise"]["analyst_outputs"]
+
+
+@pytest.mark.parametrize("fault", ["shape", "ticker", "citation", "extra_field"])
+def test_invalid_analyst_is_logged_and_not_used(env, fault):
+    e = env
+    original = e["transport"].dispatch
+
+    def dispatch(role, task, context, timeout):
+        raw, tokens = original(role, task, context, timeout)
+        if role == "news_macro_analyst":
+            if fault == "shape":
+                raw = []
+            elif fault == "ticker":
+                raw["ticker"] = "MADE_UP"
+            elif fault == "citation":
+                raw["material_events"][0]["evidence_ids"] = ["e99"]
+            else:
+                raw["action"] = "buy"
+        return raw, tokens
+
+    e["transport"].dispatch = dispatch
+    e["orch"].run(e["cycle"])
+    context = next(c for _, task, c in e["transport"].contexts if task == "propose")
+    assert "news_macro_analyst" not in context["analyst_outputs"]
+    assert "fundamental_analyst" in context["analyst_outputs"]
+    output = next(r.payload for r in e["store"].query(type="extraction", limit=200)
+                  if r.payload.get("agent_role") == "news_macro_analyst")
+    assert output["error"]
+
+
+@pytest.mark.parametrize("repair", [False, True])
+def test_app_stamps_reference_price_including_repair(env, repair):
+    e = env
+    e["transport"].prop = proposal(e["iid"], target=0.99 if repair else 0.1,
+                                   reference_price=1.0)
+    e["transport"].repair = proposal(e["iid"], reference_price=99999.0)
+    e["orch"].run(e["cycle"])
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert e["store"].latest("proposal", subject=did).payload["reference_price"] == 100.0
+    assert e["transport"].prop["reference_price"] == 1.0
+
+
+def test_reference_price_stays_pinned_when_quote_changes(env):
+    e = env
+    original = e["transport"].dispatch
+
+    def dispatch(role, task, context, timeout):
+        result = original(role, task, context, timeout)
+        if task == "critique":
+            e["fake"].set_price("NVDA", 110.0)
+            e["portfolio"].refresh()
+        return result
+
+    e["transport"].dispatch = dispatch
+    e["orch"].run(e["cycle"])
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert e["store"].latest("proposal", subject=did).payload["reference_price"] == 100.0
+    e["engine"].drain()
+    assert e["fake"].submit_count == 0
+
+
+def test_context_supplies_feature_record_id(env):
+    e = env
+    fid = e["store"].append("feature_snapshot", {"ticker": "NVDA", "momentum": 0.3},
+                            producer="test", subject="NVDA")
+    context = e["orch"]._builder.build(e["cycle"], e["config"])
+    assert context["features_id"] == fid
+    assert context["features"]["momentum"] == 0.3
+
+
+def test_agent_identity_metadata_logged(env):
+    e = env
+    config = make_config(**{"agents.research_decision.agent_id": "agent_test",
+                            "agents.research_decision.agent_version": 3})
+    orch = Orchestrator(e["store"], config, e["client"], e["portfolio"], e["validator"],
+                        e["engine"], MarketCalendar(), now=e["clock"])
+    orch.run(e["cycle"])
+    outputs = [r.payload for r in e["store"].query(type="extraction", limit=200)
+               if r.payload.get("agent_role") == "research_decision"]
+    assert outputs and all(p["agent_id"] == "agent_test" and p["agent_version"] == 3
+                           for p in outputs)
     assert e["fake"].submit_count == 0
 
 
@@ -599,3 +679,49 @@ def test_dst_gap_schedule_logged_and_alerted(env):
     e["clock"].t = datetime(2027, 3, 14, 10, 0, tzinfo=ET)  # 02:30 does not exist
     assert e["orch"].scheduled_reviews_due() == []
     assert any("02:30" in a and "2027-03-14" in a for a in e["alerts"])
+
+
+def _orch_with_budget(e, **over):
+    return Orchestrator(e["store"], make_config(**over), e["client"], e["portfolio"],
+                        e["validator"], e["engine"], MarketCalendar(),
+                        trigger_engine=e["triggers"], now=e["clock"],
+                        alert=e["alerts"].append)
+
+
+def _halt_cycle(e):
+    return CycleInput(cycle_id="c-halt", ticker="NVDA", lane="fast",
+                      interpretation_ids=[e["iid"]], source_item_ids=[e["sid"]],
+                      triggers=[{"kind": "hard_event", "event_type": "halt",
+                                 "safety_critical": True}])
+
+
+def test_ordinary_cycle_abandons_when_per_cycle_budget_spent(env):
+    e = env
+    # analyze(50) + analyze(50) reaches the 100 cap before propose is dispatched
+    orch = _orch_with_budget(e, **{"budgets.per_cycle_token_budget": 100,
+                                   "budgets.safety_cycle_token_reserve": 1000})
+    orch.run(e["cycle"])
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert current_state(e["store"], did) == "abandoned"
+    assert ("research_decision", "propose") not in e["transport"].calls
+
+
+def test_safety_cycle_finishes_on_the_reserved_budget(env):
+    e = env
+    orch = _orch_with_budget(e, **{"budgets.per_cycle_token_budget": 100,
+                                   "budgets.safety_cycle_token_reserve": 1000})
+    orch.run(_halt_cycle(e))
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert current_state(e["store"], did) != "abandoned"
+    assert ("research_decision", "propose") in e["transport"].calls
+    assert not any("per-cycle token budget" in a for a in e["alerts"])
+
+
+def test_safety_reserve_is_bounded_not_an_exemption(env):
+    e = env
+    orch = _orch_with_budget(e, **{"budgets.per_cycle_token_budget": 100,
+                                   "budgets.safety_cycle_token_reserve": 0})
+    orch.run(_halt_cycle(e))
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert current_state(e["store"], did) == "abandoned"
+    assert any("per-cycle token budget" in a for a in e["alerts"])

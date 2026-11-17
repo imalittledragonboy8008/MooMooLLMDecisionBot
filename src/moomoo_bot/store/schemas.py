@@ -5,6 +5,7 @@ persisted values — do not rename without a migration.
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -30,6 +31,13 @@ RECORD_TYPES = (
     "thesis",
     "thesis_update",
     "quote",
+    # additive (leaderboard plan P1/P4/P5): new types only, no rename, no
+    # envelope change — existing rows and readers are untouched.
+    "bar",
+    "leaderboard_snapshot",
+    "correlation_snapshot",
+    # additive (S17): weekly measurement digest, one record per covered date
+    "digest",
 )
 
 # -- decision state machine (§8.2, persisted names) ---------------------------
@@ -108,6 +116,19 @@ def _unit_interval(value: Any, name: str) -> None:
              f"{name} must be in [0,1], got {value!r}")
 
 
+def coerce_relevance(value: Any) -> float:
+    """Relevance is continuous in [0,1]. Records written before that change
+    stored a bool, so reading old data maps true -> 1.0 and false -> 0.0."""
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if not isinstance(value, (int, float)):
+        raise SchemaError(f"relevance must be a float in [0,1], got {value!r}")
+    val = float(value)
+    if not math.isfinite(val) or not 0.0 <= val <= 1.0:
+        raise SchemaError(f"relevance must be a finite float in [0,1], got {value!r}")
+    return val
+
+
 def provenance_key(scope: str, risk_type: str, origin: str) -> str:
     """FROZEN construction (§9.2): '<scope>:<risk_type>:<origin>'.
 
@@ -123,10 +144,16 @@ def provenance_key(scope: str, risk_type: str, origin: str) -> str:
 
 @dataclass
 class Interpretation:
-    """§2 Stage-2 output. Links: interpretation → extraction → source item."""
+    """§2 Stage-2 output. Links: interpretation → extraction → source item.
+
+    `relevant` is a continuous float in [0,1], not a bool. `event_time` is the
+    event/published time the model read from the item (ISO-8601 UTC or null);
+    it is distinct from the store's `recorded_at` (system receipt) and from
+    interpretation/decision time, which the bitemporal envelope carries.
+    """
 
     ticker: str
-    relevant: bool
+    relevant: float
     sentiment: str
     category: str
     thesis_impact: str
@@ -138,10 +165,14 @@ class Interpretation:
     source_item_id: str
     extraction_id: str | None = None
     chunk_offsets: list[dict] | None = None  # long-item reduce: per-chunk citation offsets
+    event_time: str | None = None
+
+    def __post_init__(self) -> None:
+        self.relevant = coerce_relevance(self.relevant)
 
     def validate(self) -> None:
         _require(bool(self.ticker), "ticker required")
-        _require(isinstance(self.relevant, bool), "relevant must be bool")
+        _unit_interval(self.relevant, "relevance")
         _require(self.sentiment in SENTIMENTS, f"bad sentiment {self.sentiment!r}")
         _require(self.category in CATEGORIES, f"bad category {self.category!r}")
         _require(self.thesis_impact in THESIS_IMPACTS, f"bad thesis_impact {self.thesis_impact!r}")
@@ -150,6 +181,13 @@ class Interpretation:
         _require(isinstance(self.abstain, bool), "abstain must be bool")
         _require(isinstance(self.supporting_evidence, list), "supporting_evidence must be list")
         _require(bool(self.source_item_id), "source_item_id required")
+        if self.event_time is not None:
+            _require(isinstance(self.event_time, str),
+                     "event_time must be an ISO-8601 UTC string or null")
+            try:
+                parse_utc(self.event_time)
+            except (ValueError, TypeError) as exc:
+                raise SchemaError(f"invalid event_time {self.event_time!r}: {exc}") from exc
 
     def to_payload(self) -> dict[str, Any]:
         self.validate()

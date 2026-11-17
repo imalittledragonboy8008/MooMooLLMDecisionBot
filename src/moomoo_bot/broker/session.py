@@ -19,8 +19,11 @@ from ..calendar import SessionInfo
 from .rate_limit import RateLimiter
 from .types import (
     AccountInfo,
+    Bar,
     BrokerError,
+    InstrumentInfo,
     NotConnectedError,
+    OrderBook,
     OrderRequest,
     OrderStatus,
     Position,
@@ -36,6 +39,13 @@ class BrokerTransport(Protocol):
     def is_connected(self) -> bool: ...
     def subscribe_quotes(self, tickers: list[str]) -> None: ...
     def get_quote(self, ticker: str) -> Quote: ...
+    def get_instrument_info(self, tickers: list[str]) -> list[InstrumentInfo]: ...
+    def get_cur_bars(self, ticker: str, num: int = 30, *, autype: int = 1,
+                     extended_time: int = 0) -> list[Bar]: ...
+    def get_history_bars(self, ticker: str, *, end: date, start: date | None = None,
+                         num: int = 370, autype: int = 1,
+                         extended_time: int = 0) -> list[Bar]: ...
+    def get_order_book(self, ticker: str) -> OrderBook: ...
     def submit_order(self, req: OrderRequest) -> OrderStatus: ...
     def cancel_order(self, client_order_id: str) -> OrderStatus: ...
     def cancel_order_by_broker_id(self, broker_order_id: str) -> OrderStatus: ...
@@ -125,6 +135,25 @@ class BrokerSession:
 
     def get_quote(self, ticker: str) -> Quote:
         return self._call("quote", "get_quote", ticker)
+
+    def get_instrument_info(self, tickers: list[str]) -> list[InstrumentInfo]:
+        return self._call("quote", "get_instrument_info", tickers)
+
+    # -- intraday bars (plan P1) ----------------------------------------------------
+
+    def get_cur_bars(self, ticker: str, num: int = 30, *, autype: int = 1,
+                     extended_time: int = 0) -> list[Bar]:
+        return self._call("kline", "get_cur_bars", ticker, num,
+                          autype=autype, extended_time=extended_time)
+
+    def get_history_bars(self, ticker: str, *, end: date, start: date | None = None,
+                         num: int = 370, autype: int = 1,
+                         extended_time: int = 0) -> list[Bar]:
+        return self._call("kline", "get_history_bars", ticker, end=end, start=start,
+                          num=num, autype=autype, extended_time=extended_time)
+
+    def get_order_book(self, ticker: str) -> OrderBook:
+        return self._call("quote", "get_order_book", ticker)
 
     # -- orders -------------------------------------------------------------------
 

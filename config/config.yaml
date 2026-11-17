@@ -14,7 +14,21 @@ market:
 
 universe:
   tickers: [NVDA, AMD, GOOGL, MU, TSLA]
-  capital: 100000                      # must match broker.paper_acc_id stake (§16.1 control arm)
+  capital: 100000                      # the competition's $100k virtual stake; must match
+                                       # broker.paper_acc_id. Initial bankroll only — live
+                                       # sizing always uses broker equity, never this value.
+
+# Moomoo x Qoder AI Paper Trading Agent Challenge guardrails. These are the
+# competition's rules, not tuning knobs: hard ceilings checked on every entry.
+# The bot's own risk limits below stay tighter. No cap here ever blocks an exit.
+competition:
+  max_executed_orders_per_day: 200     # broker-accepted orders per trading session
+  max_positions: 100                   # distinct held tickers (pending buys count)
+  max_single_stock_pct: 0.40           # hard ceiling; risk.max_position_pct is the working target
+  eligible_types: [stock, etf]         # options are permitted by the rules, not traded by the MVP
+  min_price: 1.0                       # exclude sub-$1 stocks
+  min_market_cap: 500000000            # exclude companies below $500m (ETFs: fund size)
+  instrument_stale_seconds: 3600       # missing or stale instrument metadata fails closed
 
 trading:
   long_only: true
@@ -37,6 +51,7 @@ broker:
   rate_limits:                        # conservative until S1 gate 8 verifies real limits
     order_calls_per_30s: 10
     quote_calls_per_30s: 30
+    kline_calls_per_30s: 30           # bar sweeps budget separately from quotes
     subscribe_max_tickers: 100
 
 state:
@@ -81,6 +96,11 @@ risk:
     rearm_margin: 0.005                    # hysteresis before re-firing a band
 
 priority:
+  # The score calculation is deterministic after interpretation. The model
+  # currently contributes relevance, importance, category, and uncertainty;
+  # source reliability and novelty are deterministic controls.
+  # relevance_contribution = w_relevance * relevance, where relevance is a
+  # continuous float in [0,1] (legacy bool records read as 1.0 / 0.0).
   weights:
     w_relevance: 0.20
     w_importance: 0.30
@@ -116,6 +136,14 @@ triggers:
   cluster_window_hours: 12
   max_concurrent_cycles: 2
   gap_alert_pct: 0.05
+  # Maximum freshness age for ORDINARY news, measured from event/published time
+  # (effective_at), falling back to system receipt (recorded_at). Older items
+  # never get fresh-news/fast-lane treatment on novelty alone; they may still
+  # settle into the slow lane or fire an independently justified hard event.
+  # Safety-critical events (halts, corporate actions, gaps, risk breaches,
+  # kill-switch, forced reductions/closes, reconciliation anomalies) are
+  # always immediate, regardless of age. Unusable timestamps fail closed.
+  news_max_age_seconds: 3600
 
 laya:
   laya_escalation_hours: 8
@@ -150,11 +178,21 @@ execution:
   order_timeout_seconds: 300
   partial_fill_policy: cancel_remainder
   partial_fill_grace_seconds: 60
+  # Simulator costs reserved against buying power so a buy never over-commits
+  # cash. fee_per_order is the estimate used until S1 gate 4 reports real paper
+  # fees; slippage_bps is a conservative reserve, not a price prediction.
+  cost_model:
+    fee_per_order: 0.0
+    slippage_bps: 5.0
 
 budgets:
   daily_token_budget: 2000000
   monthly_token_budget: 30000000
   per_cycle_token_budget: 150000
+  # safety-critical cycles (halt, gap, breach, kill, forced close, reconciliation
+  # anomaly) get this much extra so they still finish once the ordinary allowance
+  # is spent — a bounded reserve, never an uncapped cycle (§12)
+  safety_cycle_token_reserve: 50000
   governor_demote_fraction: 0.8       # at 80%: demote fast lane, restrict critic, fanout->1
   agent_retries: 2
   schema_repairs: 1
@@ -176,6 +214,161 @@ feeds:
 
 reviews:
   schedule_et: ["08:00", "12:30", "15:30"]   # stored as ET + resolved UTC instant
+  # The leaderboard's rank-based portfolio checks reuse this same schedule
+  # (plan P7) — there is deliberately no second schedule to drift out of sync.
+
+# ---------------------------------------------------------------------------
+# Leaderboard strategy (IMPLEMENTATION_PLAN P1–P8). Every number the strategy
+# uses lives here, never in code. Hot-reloaded with the rest of the config; a
+# cycle grabs one snapshot and uses it for its whole lifetime.
+#
+# The competition wall above (competition.*) and the risk caps under risk.*
+# remain the OUTER limits. Everything here is tighter and fires first, and no
+# knob here may ever block a risk-reducing exit.
+# ---------------------------------------------------------------------------
+leaderboard:
+  enabled: true
+  baskets_file: config/baskets.yaml   # classification surface: assignments, labels, ETF holdings
+  bar_minutes: 15
+
+  features:
+    atr_window: 14                    # completed bars in the ATR mean
+    rvol_baseline_sessions: 5         # prior sessions used for the same-slot baseline
+    min_bars: 3                       # fewer completed bars today ⇒ degraded, not scored
+
+  bars:
+    autype: 1                         # 1 = forward-adjusted (split/dividend) prices
+    extended_time: 0                  # regular session only; no pre/post bars
+    cur_bars: 30                      # depth of each per-bar-close sweep
+    history_bars: 370                 # startup backfill depth (API max)
+    max_age_seconds: 1200             # a completed bar older than this is stale for scoring
+    recorder: true                    # record bars from day one, even in read-only mode
+
+  # Fraction of NAV per basket. Sums to 0.75 = 1 - cash.target_pct.
+  # leveraged 0.0 disables the basket entirely (profile stubbed, no entries).
+  ceilings:
+    broad_etf: 0.35
+    low_vol: 0.25
+    high_vol: 0.15
+    leveraged: 0.0
+
+  cash:
+    target_pct: 0.25                  # aim to keep a quarter in cash
+    hard_floor_pct: 0.15              # invariant: never below this
+
+  # Composite weights per basket: conformity / news / momentum.
+  weights:
+    broad_etf: {conformity: 0.50, news: 0.20, momentum: 0.30}
+    low_vol:   {conformity: 0.30, news: 0.40, momentum: 0.30}
+    high_vol:  {conformity: 0.25, news: 0.45, momentum: 0.30}
+    leveraged: {conformity: 0.25, news: 0.45, momentum: 0.30}
+
+  # Per-basket conformity profiles. `prefer: low|high|band` is what makes the
+  # SAME feature value good in one basket and bad in another (high ATR is a fit
+  # for high_vol and a misfit for broad_etf). low/high are the fit boundaries.
+  conformity_profiles:
+    broad_etf:
+      atr_pct:        {weight: 0.40, prefer: low,  low: 0.0010, high: 0.0060}
+      vwap_adherence: {weight: 0.35, prefer: high, low: 0.40,   high: 0.90}
+      rvol:           {weight: 0.25, prefer: band, low: 0.80,   high: 1.30, tolerance: 0.50}
+    low_vol:
+      atr_pct:        {weight: 0.45, prefer: low,  low: 0.0015, high: 0.0080}
+      vwap_adherence: {weight: 0.35, prefer: high, low: 0.45,   high: 0.90}
+      rvol:           {weight: 0.20, prefer: band, low: 0.70,   high: 1.40, tolerance: 0.60}
+    high_vol:
+      atr_pct:        {weight: 0.40, prefer: high, low: 0.0060, high: 0.0250}
+      vwap_adherence: {weight: 0.25, prefer: band, low: 0.30,   high: 0.80, tolerance: 0.40}
+      rvol:           {weight: 0.35, prefer: high, low: 1.00,   high: 2.50}
+    leveraged:
+      stub: true                      # disabled basket; never scored, never traded
+
+  eligibility:                        # a failed gate means NO score, not a low score
+    min_addv_usd: 20000000            # average daily dollar volume
+    addv_lookback_sessions: 5
+    max_spread_bps: 25                # applied only when the book is actually known
+    max_execution_cost_bps: 60        # spread + 2x slippage reserve
+    max_bar_age_seconds: 1200
+    min_price: 1.0                    # mirrors competition.min_price, stated explicitly
+    require_instrument_eligible: true # competition.instrument_eligibility first
+
+  news:
+    half_life_hours: 6                # mirrors risk.half_life_hours.news
+    window_hours: 12                  # mirrors triggers.window_hours
+    cluster_similarity: 0.6           # mirrors triggers.cluster_similarity: 10 copies = 1 catalyst
+    min_source_quality: 0.5           # below this, news may only SUBTRACT (never add risk)
+    min_confidence: 0.5               # confidence = 1 - interpretation.uncertainty
+    min_relevance: 0.0                # continuous relevance floor; 0.0 = legacy "any non-zero"
+    block_severity: 0.7               # net <= -0.7 => block_new_longs risk observation
+    block_origin: leaderboard_news
+
+  momentum:
+    roc_bars: [1, 2, 3]
+    roc_weight: 0.45
+    vwap_distance_weight: 0.35
+    direction_weight: 0.20
+    roc_scale_pct: 0.010              # 1% move over the ROC window maps to full scale
+    vwap_distance_scale_atr: 2.0      # 2 ATR from VWAP maps to full scale
+    agreement_gate_atr: 1.0           # headline vs price disagreeing by >=1 ATR => no confirmation
+    agreement_neutral_score: 50
+
+  smoothing:
+    method: median                    # median | ema
+    bars: 3                           # median over the last 3 COMPLETED bars
+    ema_alpha: 0.5
+
+  correlation:                        # sizing/caps only — never enters the score
+    window_bars: 60
+    min_obs: 40
+    cluster_threshold: 0.70
+    near_duplicate: 0.85
+    sector_fallback_threshold: 0.50   # same sector/theme + rho >= this still clusters
+    band_low: 0.50
+    band_high: 0.70
+
+  caps:                               # all tighter than the competition wall
+    single_name_pct: 0.08             # working cap (competition allows 0.40)
+    cluster_nav_pct: 0.10
+    cluster_basket_fraction: 0.60     # cluster <= 60% of its basket's budget
+    sector_nav_pct: 0.25              # also wired into risk.factor_groups enforcement
+    look_through: true                # ETF holdings count with direct exposure
+
+  sizing:
+    risk_per_name_pct: 0.0035         # 0.35% of equity risked per name (spec 0.25–0.5%)
+    atr_stop_multiple: 2.0            # stop distance = 2 x ATR
+    rank_multipliers:
+      p90: 1.25                       # >= 90th percentile
+      p70: 1.00                       # 70th–90th
+      p40: 0.75                       # 40th–70th: hold/reduce only
+      below_p40: 0.0                  # < 40th: exit review via risk tiers
+    edge_capture_fraction: 0.5        # fraction of ATR expected over the holding horizon
+    min_edge_ratio: 1.5               # expected edge must beat round-trip cost by this
+    max_target_weight: 0.08
+
+  entry:
+    top_n: 5                          # only ranks 1–5 are tradeable; rank 6 is never promoted
+    # 2 consecutive COMPLETED bars is also what enforces the plan's "propose at
+    # bar t+1": a name first ranked at bar t has persistence 1, so it is not
+    # entry_ready and cannot be proposed until bar t+1's close. There is no
+    # separate delay knob — one would be redundant with this gate.
+    consecutive_bars: 2
+    max_new_per_bar: 2                # pace entries so one bar cannot spend the day's budget
+
+  budget:                             # internal event budget; competition 200/day stays the wall
+    daily_events: 100
+    rank_change_reserve: 50           # ring-fenced for rank changes
+    rank_change_max: 75
+    tier_change_persist_bars: 2       # ignore small tier changes unless persistent
+
+  # Time-of-day buckets. RVOL baselines and component normalization are computed
+  # within (basket, regime) so an open-auction spike is not compared to midday.
+  regimes:
+    open:   {start_et: "09:30", end_et: "10:30"}
+    midday: {start_et: "10:30", end_et: "15:00"}
+    close:  {start_et: "15:00", end_et: "16:00"}
+
+  view:
+    notify_on_check: true             # read-only leaderboard summary via operator notifications
+    cli_rows: 25
 
 notifications:
   liveness_alert_minutes: 60
@@ -186,18 +379,36 @@ measurement:
   min_decisions: 100
   min_trading_days: 60
   control_spy_arm: true
-  digest_weekday: 5                   # Friday
+  digest_weekday: 5                   # Friday (ISO weekday: Mon=1 .. Sun=7)
+  digest_dir: data/digests            # weekly digest repo files (relative to repo root)
   fee_model: broker                   # paper fees as reported; zero fees stated as limitation
 
-agents:                               # each role: editable prompt + model (QCA agent ids in secrets)
+agents:                               # IDs/versions are public metadata; credentials stay in secrets.yaml
   orchestrator: {model: default, prompt_version: v1}
-  news_macro_analyst: {model: default, prompt_version: v1}
-  fundamental_analyst: {model: default, prompt_version: v1}
-  technical_view: {enabled: false, model: default, prompt_version: v1}
-  portfolio_manager: {model: default, prompt_version: v1}
-  research_decision: {model: default, prompt_version: v1}
-  critic: {scope: exposure_changing, model: default, prompt_version: v1}
-  interpretation: {model: default, prompt_version: v1}
+  news_macro_analyst: {agent_id: null, agent_version: 1, model: default, prompt_version: v1}
+  fundamental_analyst: {agent_id: null, agent_version: 1, model: default, prompt_version: v1}
+  technical_view: {enabled: false, agent_id: null, agent_version: 1, model: default, prompt_version: v1}
+  portfolio_manager: {agent_id: null, agent_version: 1, model: default, prompt_version: v1}
+  research_decision: {agent_id: null, agent_version: 1, model: default, prompt_version: v1}
+  critic: {scope: exposure_changing, agent_id: null, agent_version: 1, model: default, prompt_version: v1}
+  interpretation: {agent_id: null, agent_version: 1, model: default, prompt_version: v1}
 
 store:
   path: data/evidence.sqlite3
+
+# ---------------------------------------------------------------------------
+# Runtime + replay (plan P8). The loop cadence is not the bar clock: bar closes
+# are detected on the session's bar grid, so a slow tick delays a close but
+# never skips or double-counts one.
+# ---------------------------------------------------------------------------
+runtime:
+  tick_seconds: 15
+  max_cycles_per_tick: 8      # a tick stays bounded even if the queue refills
+  feed_scan_limit: 200        # newest feed items examined per poll for unprocessed ones
+
+# The replay fill model is pessimistic relative to paper: a buy crosses the ask
+# plus slippage, a sell hits the bid minus slippage, and every order pays a fee.
+replay:
+  spread_bps: 5.0             # assumed spread when no book was recorded with the bar
+  slippage_bps: 5.0           # one-way, on top of the spread
+  fee_per_order: 0.0          # paper fees as reported; zero is a stated limitation
