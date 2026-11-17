@@ -83,7 +83,11 @@ def buy(engine, store, config, clock, ticker, qty):
 def env():
     store = EvidenceStore()
     clock = Clock(datetime(2026, 11, 16, 10, 0, tzinfo=ET))
-    config = make_config()
+    # These tests exercise news-severity risk mechanics on deliberately
+    # concentrated books (often 100% one name). The competition's 40%
+    # single-stock ceiling is relaxed here so it does not auto-reduce the
+    # position under test; tests/test_competition.py covers the ceiling itself.
+    config = make_config(**{"competition.max_single_stock_pct": 1.0})
     fake = FakeBroker(cash=100000.0)
     session = BrokerSession(fake, rate_limiter=RateLimiter({"order": (1000, 30.0),
                                                            "quote": (1000, 30.0)}),

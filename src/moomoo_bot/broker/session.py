@@ -20,6 +20,7 @@ from .rate_limit import RateLimiter
 from .types import (
     AccountInfo,
     BrokerError,
+    InstrumentInfo,
     NotConnectedError,
     OrderRequest,
     OrderStatus,
@@ -36,6 +37,7 @@ class BrokerTransport(Protocol):
     def is_connected(self) -> bool: ...
     def subscribe_quotes(self, tickers: list[str]) -> None: ...
     def get_quote(self, ticker: str) -> Quote: ...
+    def get_instrument_info(self, tickers: list[str]) -> list[InstrumentInfo]: ...
     def submit_order(self, req: OrderRequest) -> OrderStatus: ...
     def cancel_order(self, client_order_id: str) -> OrderStatus: ...
     def cancel_order_by_broker_id(self, broker_order_id: str) -> OrderStatus: ...
@@ -125,6 +127,9 @@ class BrokerSession:
 
     def get_quote(self, ticker: str) -> Quote:
         return self._call("quote", "get_quote", ticker)
+
+    def get_instrument_info(self, tickers: list[str]) -> list[InstrumentInfo]:
+        return self._call("quote", "get_instrument_info", tickers)
 
     # -- orders -------------------------------------------------------------------
 

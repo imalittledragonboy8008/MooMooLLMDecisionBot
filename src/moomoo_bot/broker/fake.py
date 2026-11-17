@@ -14,6 +14,7 @@ from ..clock import now_utc
 from .types import (
     AccountInfo,
     BrokerError,
+    InstrumentInfo,
     NotConnectedError,
     OrderRequest,
     OrderStatus,
@@ -34,6 +35,7 @@ class FakeBroker:
         fee_per_order: float = 0.0,
         supports_extended_hours: bool = False,
         supports_modify: bool = True,
+        instruments: dict[str, dict] | None = None,
     ):
         self._cash = cash
         self._prices = prices or {"NVDA": 100.0, "AMD": 120.0, "GOOGL": 170.0,
@@ -49,6 +51,8 @@ class FakeBroker:
         self.supports_extended_hours = supports_extended_hours
         self.supports_modify = supports_modify
         self.submit_count = 0
+        self._instruments = instruments or {}
+        self.instrument_info_fails = False
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -83,6 +87,31 @@ class FakeBroker:
             raise BrokerError(f"no quote for {ticker}")
         return Quote(ticker=ticker, price=self._prices[ticker], volume=1_000_000.0,
                      timestamp=now_utc(), quote_type="synthetic")
+
+    def set_instrument(self, ticker: str, **fields) -> None:
+        """Override eligibility facts for a ticker (type, market_cap, sec_status,
+        suspended, lot_size). Unset fields default to an eligible large-cap stock."""
+        self._instruments.setdefault(ticker, {}).update(fields)
+
+    def get_instrument_info(self, tickers: list[str]) -> list[InstrumentInfo]:
+        self._require_up()
+        if self.instrument_info_fails:
+            raise BrokerError("instrument snapshot unavailable")
+        out = []
+        for ticker in tickers:
+            if ticker not in self._prices:
+                continue  # no row ⇒ eligibility fails closed
+            meta = self._instruments.get(ticker, {})
+            out.append(InstrumentInfo(
+                ticker=ticker,
+                instrument_type=meta.get("instrument_type", "stock"),
+                market_cap=float(meta.get("market_cap", 10_000_000_000.0)),
+                sec_status=meta.get("sec_status", "NORMAL"),
+                suspended=bool(meta.get("suspended", False)),
+                lot_size=int(meta.get("lot_size", 1)),
+                timestamp=now_utc(),
+            ))
+        return out
 
     # -- orders ------------------------------------------------------------------
 

@@ -18,6 +18,7 @@ from typing import Any
 
 from .calendar import MarketCalendar
 from .clock import now_utc, to_utc_iso
+from .competition import CompetitionGuard
 from .config import ConfigSnapshot
 from .interpret import QcaClient
 from .portfolio import PortfolioState
@@ -121,6 +122,8 @@ class RiskEngine:
         self._max_closes = int(config.get("risk.max_auto_closes_per_day", 3))
         self._hard_sev = float(config.get("risk.hard_event_severity", 0.9))
         self._stale_seconds = float(config.get("state.state_stale_seconds", 60))
+        self._competition = CompetitionGuard(store, calendar, config, now=now)
+        self._ceiling_severity: dict[str, float] = {}
         pm = config.get("risk.portfolio_monitor", {})
         self._dd_bands = sorted(float(b) for b in pm.get("drawdown_bands", [0.02, 0.05, 0.10]))
         self._pnl_bands = sorted(float(b) for b in pm.get("day_pnl_bands", [0.015, 0.03]))
@@ -386,10 +389,51 @@ class RiskEngine:
             total += pos.quantity * price
         return total
 
+    def _ceiling_active(self, ticker: str) -> bool:
+        prov = provenance_key(ticker, "concentration", "competition_ceiling")
+        obs = [r for r in self._store.query(type="risk_observation", subject=ticker, limit=10000)
+               if r.payload.get("provenance") == prov]
+        if not obs:
+            return False
+        res = [r for r in self._store.query(type="risk_resolution", subject=ticker, limit=10000)
+               if r.payload.get("provenance") == prov]
+        last_res = max((r.recorded_at for r in res), default=None)
+        return last_res is None or max(r.recorded_at for r in obs) > last_res
+
+    def _monitor_single_stock_ceiling(self, snap) -> None:
+        """A holding drifts above the competition's single-stock ceiling through
+        price appreciation alone. Blocking new buys does not cure that, so raise
+        a concentration risk the engine can reduce (§9.2)."""
+        ceiling = self._competition.rules.max_single_stock_pct
+        over = dict(self._competition.over_ceiling_holdings(snap))
+        for pos in snap.positions:
+            if pos.quantity <= 0:
+                continue
+            ticker = pos.ticker
+            if ticker not in over:
+                if self._ceiling_active(ticker):
+                    self.resolve(ticker, provenance_key(ticker, "concentration",
+                                                        "competition_ceiling"),
+                                 "single-stock exposure back under the competition ceiling")
+                    self._ceiling_severity.pop(ticker, None)
+                    self._notify(f"competition: {ticker} back under the {ceiling:.0%} ceiling")
+                continue
+            weight = over[ticker]
+            # at the ceiling this is already reduce-tier; twice the ceiling is a
+            # hard event, which bypasses persistence and the action caps
+            severity = min(1.0, 0.6 + (weight - ceiling) / ceiling)
+            prev = self._ceiling_severity.get(ticker)
+            if prev is None or severity >= prev + 0.1:
+                self.observe(ticker, "concentration", "competition_ceiling", severity, [])
+                self._ceiling_severity[ticker] = severity
+                self._notify(f"competition: {ticker} at {weight:.1%} of equity, "
+                             f"above the {ceiling:.0%} single-stock ceiling")
+
     def monitor_portfolio(self, now: datetime) -> list[dict[str, Any]]:
         snap = self._portfolio.snapshot()
         if snap is None:
             return []
+        self._monitor_single_stock_ceiling(snap)
         equity = snap.account.equity
         peak = self._peak_equity(equity)
         drawdown = (peak - equity) / peak if peak > 0 else 0.0

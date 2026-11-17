@@ -22,6 +22,7 @@ from .broker.session import BrokerSession
 from .broker.types import BrokerError, NotConnectedError, OrderRequest, OrderStatus
 from .calendar import MarketCalendar
 from .clock import now_utc, to_utc_iso
+from .competition import CompetitionGuard
 from .config import ConfigSnapshot
 from .portfolio import PortfolioState
 from .store.decision_log import append_transition, create_decision, current_state
@@ -74,6 +75,7 @@ class ExecutionEngine:
         self._now = now
         self._alert = alert
         self._operator_confirm = operator_confirm
+        self._competition = CompetitionGuard(store, calendar, config, now=now)
         self._ttl = config.get("execution.decision_ttl_seconds", 1800)
         self._grace = config.get("execution.overnight_ttl_grace_seconds", 300)
         self._adverse = config.get("execution.max_adverse_move_pct", 0.015)
@@ -314,6 +316,20 @@ class ExecutionEngine:
             self._abandon(did, f"quote moved {quote.price / reference - 1.0:+.2%} beyond "
                                f"max_adverse_move_pct — stale decision abandoned, not force-fit")
             return "adverse_move"
+
+        # Re-check the competition caps at submission: equity, holdings and the
+        # daily order count all move between validation and here. Exits skip this
+        # entirely — a cap must never trap a risk-reducing order (§9.4).
+        if is_entry:
+            if not self._competition.order_budget_available():
+                self._abandon(did, "competition: daily executed-order cap reached")
+                return "competition_order_cap"
+            if self._competition.position_cap_breach(ticker, snapshot):
+                self._abandon(did, "competition: position cap reached")
+                return "competition_position_cap"
+            if self._competition.single_stock_breach(ticker, snapshot, quantity * quote.price):
+                self._abandon(did, "competition: single-stock ceiling breached")
+                return "competition_single_stock"
 
         if not self._calendar.is_regular_session(now) and not self._extended:
             if side == "sell":

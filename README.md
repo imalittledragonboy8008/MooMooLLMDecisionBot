@@ -6,6 +6,12 @@ Implements PRD v1.1 (`../Project_PRD_MooMoo.md`) per `../implementation-plan.md`
 Deterministic application plumbing + guardrails; Qoder Cloud Agents do the
 research and judgment. Python 3.12, asyncio single process, SQLite evidence store.
 
+Built for the **Moomoo x Qoder AI Paper Trading Agent Challenge**: $100k virtual
+funds, 200 executed orders/day, 100 positions, ≤40% single-stock exposure,
+US stocks/ETFs only (no sub-$1 stocks, no companies below $500m). These ceilings
+are enforced in code on every entry and never block an exit — see
+[docs/competition-rules.md](docs/competition-rules.md).
+
 ## Status — Phase 1 (S1, S2, S3)
 
 | Story | Deliverable | State |
@@ -61,9 +67,13 @@ src/moomoo_bot/
     mcp.py                MCP JSON-RPC client (Qoder proxy, auth/consent errors)
     moomoo_mcp.py         moomoo MCP transport (sim_trade_* only, pinned account)
     fake.py               in-memory broker for tests + failure injection
+  competition.py        challenge guardrails: order budget, position cap, 40%
+                          ceiling, universe eligibility, simulator cost reserve
 scripts/probe_gates.py    §17.2 verification gates
+docs/competition-rules.md challenge rules, where each is enforced, interpretations
 tests/                    broker wrapper, DST week, half-day, holiday, overnight gap,
-                          store invariants, and the probe against the fake broker
+                          store invariants, competition guardrails, and the probe
+                          against the fake broker
 ```
 
 ## Frozen interfaces (rename = data migration)

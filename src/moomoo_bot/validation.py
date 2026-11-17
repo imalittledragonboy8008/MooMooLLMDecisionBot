@@ -17,6 +17,7 @@ from typing import Any
 
 from .calendar import MarketCalendar
 from .clock import now_utc, to_utc_iso
+from .competition import CompetitionGuard, instrument_eligibility
 from .config import ConfigSnapshot
 from .portfolio import PortfolioState, PortfolioSnapshot
 from .store.citations import validate_citations
@@ -55,6 +56,7 @@ class ProposalValidator:
         self._portfolio = portfolio
         self._calendar = calendar
         self._now = now
+        self._competition = CompetitionGuard(store, calendar, config, now=now)
         self._stale_seconds = config.get("state.state_stale_seconds", 60)
         self._max_position = config.get("risk.max_position_pct", 0.25)
         self._max_factor = config.get("risk.max_factor_pct", 0.40)
@@ -281,14 +283,35 @@ class ProposalValidator:
                 return ValidationResult(False, ["daily loss stop active"])
             if self.kill_switch_blocked(snapshot):
                 return ValidationResult(False, ["drawdown kill switch active (operator resumes)"])
+            # Competition guardrails. Entries only: an exit must never be trapped
+            # by a cap, even for a holding that has drifted out of eligibility.
+            eligible, why = instrument_eligibility(
+                snapshot.instruments.get(proposal.ticker), order["price"],
+                self._competition.rules, self._now())
+            if not eligible:
+                return ValidationResult(False, [f"competition universe: {why}"])
+            if not self._competition.order_budget_available():
+                return ValidationResult(False, [
+                    f"competition: {self._competition.rules.max_executed_orders_per_day} "
+                    f"executed orders/day reached"])
+            if self._competition.position_cap_breach(proposal.ticker, snapshot):
+                return ValidationResult(False, [
+                    f"competition: {self._competition.rules.max_positions} position cap reached"])
+            if self._competition.single_stock_breach(proposal.ticker, snapshot, order["notional"]):
+                return ValidationResult(False, [
+                    f"competition: single-stock exposure would exceed "
+                    f"{self._competition.rules.max_single_stock_pct:.0%}"])
             if self._factor_cap_breach(proposal.ticker, proposal.target_weight, snapshot):
                 return ValidationResult(False, [
                     f"factor concentration cap {self._max_factor:.0%} breached"])
-            if order["notional"] > snapshot.account.cash + sells_proceeds:
+            reserve = self._competition.cost_reserve(order["notional"])
+            needed = order["notional"] + reserve
+            if needed > snapshot.account.cash + sells_proceeds:
                 return ValidationResult(False, [
-                    f"insufficient buying power: need {order['notional']:.2f}, "
+                    f"insufficient buying power: need {needed:.2f} "
+                    f"(incl. {reserve:.2f} simulator cost reserve), "
                     f"cash {snapshot.account.cash:.2f} + sell proceeds {sells_proceeds:.2f}"])
-            if sells_proceeds > 0 and order["notional"] > snapshot.account.cash:
+            if sells_proceeds > 0 and needed > snapshot.account.cash:
                 order["funded_by_sells"] = True  # funded pair: sells submit first
         else:
             pos = next((p for p in snapshot.positions if p.ticker == proposal.ticker), None)

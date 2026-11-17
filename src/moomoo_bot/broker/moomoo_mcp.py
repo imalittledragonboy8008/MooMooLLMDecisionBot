@@ -20,6 +20,7 @@ from .mcp import MCPClient
 from .types import (
     AccountInfo,
     BrokerError,
+    InstrumentInfo,
     OrderRequest,
     OrderStatus,
     Position,
@@ -85,6 +86,18 @@ def _opt_num(value) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _instrument_type(row: dict) -> str:
+    """The snapshot's *_valid flags say what the symbol IS. Order matters: a
+    contract row is an option before it is anything else, and a fund row is an
+    ETF rather than an equity."""
+    for flag, kind in (("option_valid", "option"), ("trust_valid", "etf"),
+                       ("index_valid", "index"), ("wrt_valid", "warrant"),
+                       ("future_valid", "future"), ("equity_valid", "stock")):
+        if row.get(flag):
+            return kind
+    return "unknown"
 
 
 class MoomooMCPClient:
@@ -171,6 +184,34 @@ class MoomooMCPClient:
             timestamp=datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC),
             quote_type="unknown",  # gate 1/5 determine real-time vs delayed
         )
+
+    def get_instrument_info(self, tickers: list[str]) -> list[InstrumentInfo]:
+        """Competition eligibility facts: market cap, security status, type.
+
+        A row without an exchange timestamp is dropped rather than given a
+        fabricated one — missing metadata must fail closed downstream.
+        """
+        if not tickers:
+            return []
+        data = self._call("quote_market_snapshot",
+                          {"code_list": [_us_code(t) for t in tickers]})
+        out = []
+        for row in data.get("snapshot_list") or []:
+            ts_ms = _opt_num(row.get("update_time"))
+            if not ts_ms:
+                log.warning("instrument snapshot for %s has no timestamp — skipped",
+                            row.get("code"))
+                continue
+            out.append(InstrumentInfo(
+                ticker=_plain_ticker(str(row.get("code") or "")),
+                instrument_type=_instrument_type(row),
+                market_cap=_num(row.get("total_market_val")),
+                sec_status=str(row.get("sec_status") or "UNKNOWN"),
+                suspended=bool(row.get("suspension")),
+                lot_size=int(_num(row.get("lot_size"), 1.0)) or 1,
+                timestamp=datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC),
+            ))
+        return out
 
     # -- orders ------------------------------------------------------------------
 

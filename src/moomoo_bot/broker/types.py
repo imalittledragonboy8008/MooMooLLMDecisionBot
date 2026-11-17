@@ -63,3 +63,20 @@ class Position:
     market_val: float
     avg_cost: float
     unrealized_pl: float
+
+
+@dataclass(frozen=True)
+class InstrumentInfo:
+    """Static/slow-moving instrument facts used for competition eligibility.
+
+    market_cap 0 means unknown, which fails closed. instrument_type is one of
+    stock | etf | option | index | warrant | future | unknown.
+    """
+
+    ticker: str
+    instrument_type: str
+    market_cap: float
+    sec_status: str
+    suspended: bool
+    lot_size: int
+    timestamp: datetime
