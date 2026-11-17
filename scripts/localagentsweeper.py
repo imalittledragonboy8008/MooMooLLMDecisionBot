@@ -1,0 +1,89 @@
+"""Read-only broker probe for the llmagentsweeper reviewer agent.
+
+Calls the moomoo MCP proxy through the bot's pinned transport, but only a
+whitelist of read-only tools. Trade tools (input/cancel/modify) are refused
+outright, and every account-scoped call is forced onto broker.paper_acc_id —
+this script cannot trade or touch another account.
+
+Usage:
+    uv run python scripts/localagentsweeper.py --list
+    uv run python scripts/localagentsweeper.py sim_trade_position_list
+    uv run python scripts/localagentsweeper.py sim_trade_history_order_list '{"start":"2026-11-18","end":"2026-11-18"}'
+    uv run python scripts/localagentsweeper.py quote_stock_quote '{"code_list":["US.NVDA"]}'
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from moomoo_bot.broker import BrokerError, MCPAuthRequired, build_transport  # noqa: E402
+from moomoo_bot.config import ConfigManager, Secrets  # noqa: E402
+
+READ_ONLY_TOOLS = frozenset({
+    "sim_trade_account_list",
+    "sim_trade_cash_info",
+    "sim_trade_position_list",
+    "sim_trade_history_order_list",
+    "quote_stock_quote",
+    "quote_market_snapshot",
+    "quote_cur_kline",
+    "quote_history_kline",
+    "quote_order_book",
+    "quote_market_state",
+})
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="read-only moomoo MCP probe (pinned paper account)")
+    parser.add_argument("tool", nargs="?", help="whitelisted MCP tool name")
+    parser.add_argument("args", nargs="?", default="{}", help="tool arguments as JSON")
+    parser.add_argument("--list", action="store_true", help="print the whitelist and exit")
+    parser.add_argument("--config", default=None)
+    parser.add_argument("--secrets", default=None)
+    opts = parser.parse_args(argv)
+
+    if opts.list:
+        print("\n".join(sorted(READ_ONLY_TOOLS)))
+        return 0
+    if not opts.tool:
+        parser.error("tool is required (or use --list)")
+    if opts.tool not in READ_ONLY_TOOLS:
+        print(f"REFUSED: {opts.tool!r} is not in the read-only whitelist", file=sys.stderr)
+        return 2
+    try:
+        args = json.loads(opts.args)
+    except json.JSONDecodeError as exc:
+        print(f"bad JSON arguments: {exc}", file=sys.stderr)
+        return 2
+    if not isinstance(args, dict):
+        print("arguments must be a JSON object", file=sys.stderr)
+        return 2
+
+    cfg = ConfigManager(opts.config) if opts.config else ConfigManager()
+    secrets = Secrets(opts.secrets) if opts.secrets else Secrets()
+    client = build_transport(cfg.current(), secrets)
+    try:
+        client.connect()  # fail-closed: verifies the pinned account and market
+        if opts.tool.startswith("sim_trade_") and opts.tool != "sim_trade_account_list":
+            args["acc_id"] = client.acc_id
+        data = client._mcp.call(opts.tool, args)
+    except MCPAuthRequired as exc:
+        print(f"operator OAuth consent pending: {exc}", file=sys.stderr)
+        return 3
+    except BrokerError as exc:
+        print(f"broker fault: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        client.close()
+    print(json.dumps(data, indent=2, default=str))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
