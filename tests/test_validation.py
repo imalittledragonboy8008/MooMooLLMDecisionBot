@@ -391,3 +391,11 @@ def test_expected_ticker_mismatch_is_repairable(env):
         wrong, "d1", started, lambda raw, reasons: proposal(evidence=[eid]),
         expected_ticker="NVDA")
     assert repaired.approved
+
+
+@pytest.mark.parametrize("action", ["hold", "no-action"])
+def test_hold_still_requires_cycle_ticker(env, action):
+    store, clock, fake, portfolio, validator, eid = env
+    wrong = proposal(ticker="AMD", action=action, evidence=[eid])
+    result = validator.validate(wrong, "d1", clock(), expected_ticker="NVDA")
+    assert not result.approved and result.repairable

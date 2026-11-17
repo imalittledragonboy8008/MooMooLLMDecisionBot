@@ -34,7 +34,7 @@ from .store.decision_log import append_transition, create_decision, current_stat
 from .store.schemas import TERMINAL_DECISION_STATES, SchemaError, Thesis
 from .store.store import EvidenceStore
 from .triggers import CycleInput, is_safety_critical
-from .validation import ProposalValidator
+from .validation import ProposalValidator, validate_agent_output
 
 log = logging.getLogger(__name__)
 
@@ -60,6 +60,7 @@ class _Cycle:
     tokens: int = 0
     per_role: dict[str, int] = field(default_factory=dict)
     entry_anchor: dict[str, Any] | None = None   # P7 deterministic exposure
+    reference_price: float | None = None
 
 
 class ContextBuilder:
@@ -100,6 +101,7 @@ class ContextBuilder:
             "evidence": retrieval.search_evidence(self._store, ticker=ticker, limit=50),
             "interpretations": retrieval.get_evidence(self._store, cycle.interpretation_ids),
             "features": features.payload if features else None,
+            "features_id": features.id if features else None,
             "quote": ({"price": quote.price, "volume": quote.volume,
                        "as_of": to_utc_iso(quote.timestamp), "quote_type": quote.quote_type}
                       if quote is not None else None),
@@ -264,6 +266,7 @@ class Orchestrator:
 
             self._invalidate_contradicted(cycle)
             context = self._builder.build(cycle, config)
+            cyc.reference_price = context["quote"]["price"] if context["quote"] else None
             cyc.available_evidence_ids = list(dict.fromkeys(
                 evidence_ids + [e["id"] for e in context.get("evidence", []) if "id" in e]))
             cyc.decision_id = create_decision(
@@ -271,9 +274,8 @@ class Orchestrator:
                 config_snapshot=config.as_dict(), evidence_ids=evidence_ids,
                 ticker=cycle.ticker, recorded_at=started_at)
             try:
-                analysts = self._run_analysts(cyc, context)
-                raw = self._dispatch(cyc, "research_decision", "propose",
-                                     {**context, "analyst_outputs": analysts})
+                context = {**context, "analyst_outputs": self._run_analysts(cyc, context)}
+                raw = self._dispatch(cyc, "research_decision", "propose", context)
             except _CycleBudgetExceeded as exc:
                 self._abandon(cyc, f"cost governor: {exc} (§12)")
                 return
@@ -487,6 +489,15 @@ class Orchestrator:
         error: str | None = None
         try:
             result = self._client.dispatch(role, task, context, timeout=cyc.timeout)
+            if task in ("analyze", "critique"):
+                try:
+                    validate_agent_output(role, result, context)
+                except SchemaError as exc:
+                    raise AgentError(str(exc)) from exc
+            if role == "research_decision" and isinstance(result, dict):
+                result = {k: v for k, v in result.items() if k != "reference_price"}
+                if cyc.reference_price is not None:
+                    result["reference_price"] = cyc.reference_price
         except AgentError as exc:
             error = str(exc)
             raise
@@ -506,6 +517,8 @@ class Orchestrator:
             {"kind": kind, "agent_role": role, "task": task,
              "model": cyc.config.get(f"agents.{role}.model"),
              "prompt_version": cyc.config.get(f"agents.{role}.prompt_version"),
+             "agent_id": cyc.config.get(f"agents.{role}.agent_id"),
+             "agent_version": cyc.config.get(f"agents.{role}.agent_version"),
              "latency_ms": latency_ms, "token_usage": tokens,
              "output": output, "error": error},
             producer="orchestrator", subject=cyc.decision_id, recorded_at=self._now(),

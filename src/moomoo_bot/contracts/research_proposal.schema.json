@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "moomoo-bot/research_proposal",
+  "title": "Research-and-decision proposal (§8.1)",
+  "description": "target_weight is a TARGET fraction of equity, never a delta. reference_price is advisory: the application stamps the quote observed at decision start and revalidates adverse move at submission. Exposure-changing proposals must cite supplied evidence (checked by the application validator).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["action", "ticker", "target_weight", "thesis", "thesis_evidence_ids", "invalidation", "horizon", "confidence"],
+  "properties": {
+    "action": {"enum": ["buy", "sell", "hold", "no-action"]},
+    "ticker": {"type": "string", "minLength": 1},
+    "target_weight": {"type": "number", "minimum": 0, "maximum": 1},
+    "thesis": {"type": "string", "minLength": 1},
+    "thesis_evidence_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "invalidation": {"type": "string", "minLength": 1},
+    "horizon": {"type": "string", "minLength": 1},
+    "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+    "cited_evidence_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "reference_price": {"type": ["number", "null"], "exclusiveMinimum": 0}
+  }
+}

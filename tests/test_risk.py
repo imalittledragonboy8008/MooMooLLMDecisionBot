@@ -2,6 +2,7 @@
 deterministic exits never trapped behind a failed agent (§9.2–9.5)."""
 
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -284,7 +285,9 @@ def test_portfolio_band_dispatches_pm_and_rearms(env):
 
         def dispatch(self, role, task, context, timeout):
             self.calls.append(context)
-            return {"investigate": False, "reason": "noise"}, 100
+            return {"ticker": "portfolio", "investigate": False, "risk_level": 0.0,
+                    "reason": "noise", "trigger_type": "drawdown", "evidence_ids": [],
+                    "abstain": False, "abstain_reason": None}, 100
 
     pm = PM()
     risk._client = QcaClient(pm, BudgetLedger(config, now=clock))
@@ -498,3 +501,72 @@ def test_failed_pm_transport_keeps_band_armed(env):
     assert first_pass >= 3
     risk.monitor_portfolio(clock())
     assert pm.calls == 2 * first_pass  # bands re-attempted next pass
+
+
+@pytest.mark.parametrize("ticker,investigate,abstain,success,cycle_count", [
+    ("NVDA", True, False, True, 1),
+    ("AMD", True, False, True, 1),
+    ("MADE_UP", True, False, False, 0),
+    ("portfolio", True, False, False, 0),
+    (None, True, False, False, 0),
+    ("portfolio", False, False, True, 0),
+    ("NVDA", "false", False, False, 0),
+    ("NVDA", True, True, True, 0),
+])
+def test_pm_only_starts_cycles_for_valid_allowed_tickers(env, ticker, investigate, abstain,
+                                                        success, cycle_count):
+    store, clock, config, fake, portfolio, engine, risk, alerts = env
+    contexts, cycles = [], []
+
+    def dispatch(role, task, context, timeout):
+        contexts.append(context)
+        return {"ticker": ticker, "investigate": investigate, "risk_level": 0.6,
+                "reason": "threshold", "trigger_type": "drawdown", "evidence_ids": [],
+                "abstain": abstain, "abstain_reason": "missing data" if abstain else None}
+
+    risk._client = SimpleNamespace(dispatch=dispatch)
+    risk._triggers = SimpleNamespace(request_cycle=lambda t, event: cycles.append((t, event)))
+    result = risk._dispatch_pm(portfolio.snapshot(), 0.6, {"kind": "drawdown"}, clock())
+    assert result is success
+    assert contexts[0]["candidate_tickers"] == config.get("universe.tickers")
+    assert len(cycles) == cycle_count
+    assert all(t in contexts[0]["candidate_tickers"] for t, _ in cycles)
+
+
+@pytest.mark.parametrize("raw", [None, [], {"investigate": "true"}])
+def test_malformed_pm_response_keeps_monitoring_alive(env, raw):
+    store, clock, config, fake, portfolio, engine, risk, alerts = env
+    risk._client = SimpleNamespace(dispatch=lambda *args, **kwargs: raw)
+    assert not risk._dispatch_pm(portfolio.snapshot(), 0.6, {"kind": "drawdown"}, clock())
+
+
+def test_pm_empty_universe_never_falls_back_to_portfolio(env):
+    store, clock, config, fake, portfolio, engine, risk, alerts = env
+    risk._tickers = []
+    cycles = []
+    raw = {"ticker": "portfolio", "investigate": True, "risk_level": 0.6,
+           "reason": "threshold", "trigger_type": "drawdown", "evidence_ids": [],
+           "abstain": False, "abstain_reason": None}
+    risk._client = SimpleNamespace(dispatch=lambda *args, **kwargs: raw)
+    risk._triggers = SimpleNamespace(request_cycle=lambda *args: cycles.append(args))
+    assert not risk._dispatch_pm(portfolio.snapshot(), 0.6, {"kind": "drawdown"}, clock())
+    assert cycles == []
+
+
+def test_pm_candidates_include_held_stocks_outside_universe(env):
+    store, clock, config, fake, portfolio, engine, risk, alerts = env
+    risk._tickers = ["AMD"]
+    snapshot = SimpleNamespace(account=SimpleNamespace(equity=1000.0, cash=0.0),
+                               positions=[SimpleNamespace(ticker="NVDA", quantity=10.0,
+                                                          market_val=1000.0)], state_version=1)
+    contexts = []
+
+    def dispatch(role, task, context, timeout):
+        contexts.append(context)
+        return {"ticker": "NVDA", "investigate": True, "risk_level": 0.6,
+                "reason": "held stock", "trigger_type": "drawdown", "evidence_ids": [],
+                "abstain": False, "abstain_reason": None}
+
+    risk._client = SimpleNamespace(dispatch=dispatch)
+    assert risk._dispatch_pm(snapshot, 0.6, {"kind": "drawdown"}, clock())
+    assert contexts[0]["candidate_tickers"] == ["NVDA", "AMD"]

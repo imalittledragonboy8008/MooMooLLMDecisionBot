@@ -382,15 +382,15 @@ measurement:
   digest_weekday: 5                   # Friday
   fee_model: broker                   # paper fees as reported; zero fees stated as limitation
 
-agents:                               # each role: editable prompt + model (QCA agent ids in secrets)
+agents:                               # IDs/versions are public metadata; credentials stay in secrets.yaml
   orchestrator: {model: default, prompt_version: v1}
-  news_macro_analyst: {model: default, prompt_version: v1}
-  fundamental_analyst: {model: default, prompt_version: v1}
-  technical_view: {enabled: false, model: default, prompt_version: v1}
-  portfolio_manager: {model: default, prompt_version: v1}
-  research_decision: {model: default, prompt_version: v1}
-  critic: {scope: exposure_changing, model: default, prompt_version: v1}
-  interpretation: {model: default, prompt_version: v1}
+  news_macro_analyst: {agent_id: null, agent_version: 1, model: default, prompt_version: v1}
+  fundamental_analyst: {agent_id: null, agent_version: 1, model: default, prompt_version: v1}
+  technical_view: {enabled: false, agent_id: null, agent_version: 1, model: default, prompt_version: v1}
+  portfolio_manager: {agent_id: null, agent_version: 1, model: default, prompt_version: v1}
+  research_decision: {agent_id: null, agent_version: 1, model: default, prompt_version: v1}
+  critic: {scope: exposure_changing, agent_id: null, agent_version: 1, model: default, prompt_version: v1}
+  interpretation: {agent_id: null, agent_version: 1, model: default, prompt_version: v1}
 
 store:
   path: data/evidence.sqlite3

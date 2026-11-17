@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "moomoo-bot/critic_findings",
+  "title": "Critic findings (§7)",
+  "description": "Exactly one critic pass per exposure-changing proposal. Findings name failure modes and contradictory evidence; gap queries carry a keyword for targeted retrieval plus the reason the gap matters. The critic cannot place or veto trades — it can only request one revision.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "failure_modes", "contradictory_evidence", "missing_assumptions", "evidence_gaps", "missing_evidence_queries", "severity", "recommend_revision", "evidence_ids"],
+  "properties": {
+    "summary": {"type": "string", "minLength": 1},
+    "failure_modes": {"type": "array", "items": {"type": "string"}},
+    "contradictory_evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["description", "evidence_ids"],
+        "properties": {
+          "description": {"type": "string", "minLength": 1},
+          "evidence_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+        }
+      }
+    },
+    "missing_assumptions": {"type": "array", "items": {"type": "string"}},
+    "evidence_gaps": {"type": "array", "items": {"type": "string"}},
+    "missing_evidence_queries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["keyword", "reason"],
+        "properties": {
+          "keyword": {"type": "string", "minLength": 1},
+          "reason": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "severity": {"type": "number", "minimum": 0, "maximum": 1},
+    "recommend_revision": {"type": "boolean"},
+    "evidence_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+  }
+}

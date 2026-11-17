@@ -22,8 +22,9 @@ from .competition import CompetitionGuard
 from .config import ConfigSnapshot
 from .interpret import QcaClient
 from .portfolio import PortfolioState
-from .store.schemas import RiskObservation, provenance_key
+from .store.schemas import RiskObservation, SchemaError, provenance_key
 from .store.store import EvidenceStore
+from .validation import validate_agent_output
 
 log = logging.getLogger(__name__)
 
@@ -483,21 +484,18 @@ class RiskEngine:
         try:
             result = self._client.dispatch("portfolio_manager", "assess_threshold", context,
                                            timeout=float(self._config.get("budgets.agent_timeout_seconds", 180)))
+            validate_agent_output("portfolio_manager", result, context)
+            if result["investigate"] and not result["abstain"] and result["ticker"] not in candidates:
+                raise SchemaError("portfolio_manager: ticker must be in candidate_tickers")
         except Exception as exc:
             # monitoring continues and the band stays armed for the next pass (§14)
             log.error("portfolio-manager agent failed: %s — logging no-investigate", exc)
             self._notify(f"portfolio threshold {event}: PM agent failed ({exc}) — no investigate")
             return False
-        if result.get("investigate"):
-            reason = result.get("reason", "PM requested investigation")
-            ticker = result.get("ticker")
-            if ticker not in candidates:
-                # the agent's ticker is never trusted to name a cycle: an
-                # off-list or "portfolio" answer falls back to an app-known name
-                if ticker and ticker != "portfolio":
-                    log.warning("PM returned ticker %r outside candidate_tickers — ignored", ticker)
-                ticker = candidates[0] if candidates else None
-            if ticker is not None and self._triggers is not None:
+        if result["investigate"] and not result["abstain"]:
+            reason = result["reason"]
+            ticker = result["ticker"]
+            if self._triggers is not None:
                 self._triggers.request_cycle(ticker, {"kind": "pm_review", "reason": reason,
                                                       "threshold_event": event})
             self._notify(f"portfolio threshold {event}: PM investigating — {reason}")

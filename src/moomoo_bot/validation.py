@@ -8,12 +8,17 @@ pending ⇒ whole-share rounding; min_trade_notional prevents dust orders.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
+
+from jsonschema import Draft202012Validator, ValidationError
 
 from .calendar import MarketCalendar
 from .clock import now_utc, to_utc_iso
@@ -49,6 +54,48 @@ class FactorGroup:
     name: str
     members: tuple[str, ...]
     max_weight: float
+
+
+_AGENT_CONTRACTS = {
+    "news_macro_analyst": "news_macro_analysis",
+    "fundamental_analyst": "fundamental_analysis",
+    "technical_view": "technical_view",
+    "critic": "critic_findings",
+    "portfolio_manager": "portfolio_assessment",
+}
+
+
+@lru_cache(maxsize=None)
+def _agent_validator(role: str) -> Draft202012Validator:
+    path = Path(__file__).with_name("contracts") / f"{_AGENT_CONTRACTS[role]}.schema.json"
+    return Draft202012Validator(json.loads(path.read_text(encoding="utf-8")))
+
+
+def validate_agent_output(role: str, raw: Any, context: dict) -> None:
+    try:
+        _agent_validator(role).validate(raw)
+    except ValidationError as exc:
+        raise SchemaError(f"{role}: {exc.message}") from exc
+    if "ticker" in raw and "ticker" in context and raw["ticker"] != context["ticker"]:
+        raise SchemaError(f"{role}: ticker must match {context['ticker']!r}")
+    available = {e["id"] for key in ("evidence", "interpretations", "targeted_evidence")
+                 for e in context.get(key, [])}
+    if context.get("features_id"):
+        available.add(context["features_id"])
+
+    def check(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "evidence_ids" and not set(value) <= available:
+                    raise SchemaError(f"{role}: evidence_ids must reference supplied evidence")
+                check(value)
+        elif isinstance(node, list):
+            for value in node:
+                check(value)
+        elif isinstance(node, float) and not math.isfinite(node):
+            raise SchemaError(f"{role}: numeric fields must be finite")
+
+    check(raw)
 
 
 def coerce_proposal(raw: dict[str, Any]) -> Proposal:
@@ -254,13 +301,13 @@ class ProposalValidator:
             proposal.validate(self._max_position)
         except (SchemaError, TypeError) as exc:
             return ValidationResult(False, [f"schema: {exc}"], repairable=True)
-        if proposal.action in ("hold", "no-action"):
-            return ValidationResult(True)  # caller terminates the decision abandoned
         if expected_ticker is not None and proposal.ticker != expected_ticker:
             # §7/§8.1: proposal, decision, thesis and order must name one ticker
             return ValidationResult(False, [
                 f"schema: proposal ticker {proposal.ticker!r} != cycle ticker "
                 f"{expected_ticker!r}"], repairable=True)
+        if proposal.action in ("hold", "no-action"):
+            return ValidationResult(True)  # caller terminates the decision abandoned
 
         cited = list(dict.fromkeys(list(proposal.cited_evidence_ids)
                                    + list(proposal.thesis_evidence_ids)))

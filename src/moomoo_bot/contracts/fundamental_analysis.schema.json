@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "moomoo-bot/fundamental_analysis",
+  "title": "Fundamental analyst output (§7)",
+  "description": "Read-only research. Factors cite evidence supplied in the context; the analyst never proposes trades.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["ticker", "summary", "financial_health", "positive_factors", "negative_factors", "confidence"],
+  "properties": {
+    "ticker": {"type": "string", "minLength": 1},
+    "summary": {"type": "string", "minLength": 1},
+    "financial_health": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["assessment", "evidence_ids"],
+      "properties": {
+        "assessment": {"type": "string", "minLength": 1},
+        "evidence_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+      }
+    },
+    "positive_factors": {"$ref": "#/$defs/factors"},
+    "negative_factors": {"$ref": "#/$defs/factors"},
+    "confidence": {"type": "number", "minimum": 0, "maximum": 1}
+  },
+  "$defs": {
+    "factors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["factor", "evidence_ids"],
+        "properties": {
+          "factor": {"type": "string", "minLength": 1},
+          "evidence_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+        }
+      }
+    }
+  }
+}
