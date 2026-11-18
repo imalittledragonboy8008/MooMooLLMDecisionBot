@@ -396,7 +396,10 @@ agents:                               # IDs/versions are public metadata; creden
   technical_view: {enabled: false, agent_id: agent_00vsldy3ftypt232nu5i, agent_version: 1, model: efficient, prompt_version: v1}
   portfolio_manager: {agent_id: agent_00vsldxgorfnkjk74txt, agent_version: 1, model: efficient, prompt_version: v1}
   research_decision: {agent_id: agent_00vsldxoxx9moj8ofwnj, agent_version: 1, model: efficient, prompt_version: v1}
-  critic: {scope: exposure_changing, agent_id: agent_00vsldxwn4vlsuufza8t, agent_version: 1, model: efficient, prompt_version: v1}
+  # revise_min_severity: run the one revision only when the critic's severity
+  # reaches this bar, it recommends revision, or it names contradictory evidence.
+  critic: {scope: exposure_changing, agent_id: agent_00vsldxwn4vlsuufza8t, agent_version: 1,
+           model: efficient, prompt_version: v1, revise_min_severity: 0.6}
   interpretation: {agent_id: agent_00vsldwt8qpkw452s36i, agent_version: 1, model: efficient, prompt_version: v1}
 
 store:

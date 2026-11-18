@@ -477,7 +477,16 @@ class RiskEngine:
                                                 "market_val": p.market_val} for p in snap.positions],
                                  "state_version": snap.state_version},
                    "risk_level": R, "threshold_event": event,
-                   "candidate_tickers": candidates}
+                   "candidate_tickers": candidates,
+                   "risk_thresholds": {
+                       "drawdown_bands": list(self._dd_bands),
+                       "day_pnl_bands": list(self._pnl_bands),
+                       # upper-middle band = first material level for an even count
+                       "material_drawdown_band": self._dd_bands[len(self._dd_bands) // 2],
+                       "material_day_pnl_band": self._pnl_bands[len(self._pnl_bands) // 2],
+                       "single_name_cap_pct": float(self._config.get(
+                           "leaderboard.caps.single_name_pct", 0.08)),
+                   }}
         if self._client is None:
             self._notify(f"portfolio threshold {event} (R={R:.2f}) — PM agent unconfigured")
             return True

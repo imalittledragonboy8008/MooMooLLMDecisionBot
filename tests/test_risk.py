@@ -529,6 +529,13 @@ def test_pm_only_starts_cycles_for_valid_allowed_tickers(env, ticker, investigat
     result = risk._dispatch_pm(portfolio.snapshot(), 0.6, {"kind": "drawdown"}, clock())
     assert result is success
     assert contexts[0]["candidate_tickers"] == config.get("universe.tickers")
+    thresholds = contexts[0]["risk_thresholds"]
+    assert thresholds["drawdown_bands"] == risk._dd_bands
+    assert thresholds["day_pnl_bands"] == risk._pnl_bands
+    assert thresholds["material_drawdown_band"] == risk._dd_bands[len(risk._dd_bands) // 2]
+    assert thresholds["material_day_pnl_band"] == risk._pnl_bands[len(risk._pnl_bands) // 2]
+    assert thresholds["single_name_cap_pct"] == config.get(
+        "leaderboard.caps.single_name_pct", 0.08)
     assert len(cycles) == cycle_count
     assert all(t in contexts[0]["candidate_tickers"] for t, _ in cycles)
 
