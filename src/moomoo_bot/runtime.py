@@ -31,6 +31,7 @@ from typing import Any
 from .bars import BarRecorder
 from .baskets import BasketManager, resolve_baskets_path
 from .broker import BrokerError, BrokerSession, build_transport
+from .broker.types import ScreenRow
 from .calendar import MarketCalendar
 from .clock import now_utc, to_et, to_utc_iso
 from .config import (
@@ -41,6 +42,8 @@ from .config import (
     Secrets,
 )
 from .correlation import CorrelationEngine, cluster_factors
+from .discovery import REWRITABLE, write_baskets
+from .discovery import select as select_universe
 from .execution import ExecutionEngine
 from .features import FeatureEngine, IntradayFeatures
 from .feeds import FeedRunner, build_connectors, default_http_get
@@ -50,6 +53,7 @@ from .measurement import VirtualBook, generate_digest, render_digest
 from .operator import ControlState, OperatorControls, TelegramNotifier, TelegramTransport
 from .orchestrator import EntryPipeline, Orchestrator
 from .portfolio import PortfolioState
+from .qca_transport import QcaTransport
 from .ranking import Leaderboard
 from .risk import RiskEngine
 from .scoring.news import NewsVelocity
@@ -131,7 +135,7 @@ def bar_boundary(now: datetime, calendar: MarketCalendar, minutes: int) -> datet
     this session has closed yet (pre-open, holiday, weekend). After the close it
     stays pinned to the closing bar, so the last bar is processed exactly once."""
     et = to_et(now)
-    info = calendar.session(et.date())
+    info = calendar.scheduled_session(et.date())
     open_dt, close_dt = info.open_dt(), info.close_dt()
     if open_dt is None or close_dt is None or et < open_dt:
         return None
@@ -155,6 +159,7 @@ class Runtime:
                  now: Callable[[], datetime] = now_utc,
                  alert: Callable[[str], None] | None = None,
                  operator_confirm: Callable[..., str | None] | None = None,
+                 screener: Callable[..., list[ScreenRow]] | None = None,
                  http_get: Callable[..., bytes] = default_http_get):
         self._now = now
         self.store = store
@@ -171,6 +176,11 @@ class Runtime:
         # the five-name research universe — otherwise it fails eligibility closed
         self.tickers = sorted(set(cfg.get("universe.tickers", []))
                               | set(self.baskets.current().tickers()))
+        self._screener = screener if screener is not None else (
+            session.screen_us_stocks
+            if getattr(session, "screener_available", False) else None)
+        self._discovery_day: date | None = None
+        self._discovery_retry_at: datetime | None = None
 
         self.portfolio = PortfolioState(
             session, store, tickers=self.tickers,
@@ -203,7 +213,8 @@ class Runtime:
                                        self.features, self.news, now=now, alert=self._alert)
         self.orchestrator = Orchestrator(
             store, cfg, self.client, self.portfolio, self.validator, self.execution,
-            self.calendar, trigger_engine=self.triggers, now=now, alert=self._alert)
+            self.calendar, trigger_engine=self.triggers,
+            entry_gate=self.pipeline.entry_block_reason, now=now, alert=self._alert)
         self.controls = OperatorControls(
             store, cfg, self.portfolio, self.execution, self.validator, self.calendar,
             control_state=ControlState(), trigger_engine=self.triggers,
@@ -246,6 +257,104 @@ class Runtime:
     def close(self) -> None:
         self.session.close()
         self.store.close()
+
+    # -- universe discovery --------------------------------------------------------
+
+    def _sync_universe(self) -> list[str]:
+        """Adopt basket edits without a restart. Held names stay polled after
+        they leave every basket, so exits always have live quotes."""
+        snapshot = self.portfolio.snapshot()
+        held = ({p.ticker for p in snapshot.positions if p.quantity > 0}
+                if snapshot is not None else set())
+        desired = sorted(set(self.config.get("universe.tickers", []))
+                         | set(self.baskets.current().tickers()) | held)
+        if desired == self.tickers:
+            return []
+        added = sorted(set(desired) - set(self.tickers))
+        self.tickers = desired
+        self.portfolio.set_tickers(desired)
+        log.info("universe adopted: %s names (+%s)", len(desired), ",".join(added) or "none")
+        return added
+
+    def maybe_discover(self, *, now: datetime | None = None,
+                       snapshot: Any = None) -> dict[str, Any] | None:
+        """One screener call per trading day, before the first bar. Rewrites
+        only low_vol/high_vol and hot-adopts the result.
+
+        Never raises: discovery is auxiliary and must not abort a tick that
+        still has risk exits to run. A failed or too-thin screen keeps the last
+        good universe and retries after `discovery.retry_seconds`.
+        """
+        cfg = self.config
+        if self._screener is None or not bool(cfg.get("discovery.enabled", False)):
+            return None
+        now = now or self._now()
+        et = to_et(now)
+        day = et.date()
+        if day == self._discovery_day or not self.calendar.is_trading_day(day):
+            return None
+        run_after = str(cfg.get("discovery.run_after_et", "09:00"))
+        try:
+            hour, minute = (int(part) for part in run_after.split(":", 1))
+        except ValueError:
+            hour, minute = 9, 0
+        if (et.hour, et.minute) < (hour, minute):
+            return None
+        if self._discovery_retry_at is not None and now < self._discovery_retry_at:
+            return None
+        retry = timedelta(seconds=float(cfg.get("discovery.retry_seconds", 900)))
+        min_price = float(cfg.get("competition.min_price", 1.0))
+        min_cap = float(cfg.get("competition.min_market_cap", 500_000_000.0))
+        min_turnover = float(cfg.get("leaderboard.eligibility.min_addv_usd", 20_000_000.0))
+        try:
+            rows = self._screener(
+                min_price=min_price, min_market_cap=min_cap,
+                min_turnover_usd=min_turnover,
+                limit=int(cfg.get("discovery.screen_limit", 300)))
+            current = self.baskets.current()
+            rewrite = tuple(cfg.get("discovery.baskets", list(REWRITABLE)))
+            fixed = {ticker for name in current.basket_names() if name not in rewrite
+                     for ticker in current.baskets.get(name, ())}
+            membership: dict[str, str] = {}
+            for name in rewrite:
+                for ticker in current.baskets.get(name, ()):
+                    membership.setdefault(ticker, name)
+            held = ({p.ticker for p in snapshot.positions if p.quantity > 0}
+                    if snapshot is not None else set())
+            result = select_universe(
+                rows, active_names=int(cfg.get("discovery.active_names", 30)),
+                high_vol_share=float(cfg.get("discovery.high_vol_share", 0.5)),
+                min_candidates=int(cfg.get("discovery.min_candidates", 15)),
+                fixed=fixed, held=held, current=membership)
+            if result is None:
+                raise BrokerError(f"screener returned {len(rows)} rows, too few "
+                                  "usable names — keeping the last universe")
+            changed = write_baskets(self.baskets.path, current.values, result,
+                                    rewrite=rewrite)
+            if changed:
+                self.baskets.reload()
+        except Exception as exc:
+            self._discovery_retry_at = now + retry
+            self._alert(f"discovery failed: {exc} — keeping the last universe")
+            return {"error": str(exc)}
+        self._discovery_day = day
+        self._discovery_retry_at = None
+        added = self._sync_universe()
+        payload = {
+            "as_of": to_utc_iso(now), "screened": result.screened,
+            "active": list(result.active), "low_vol": list(result.low_vol),
+            "high_vol": list(result.high_vol), "added": list(result.added),
+            "removed": list(result.removed), "rewrote": changed,
+            "min_price": min_price, "min_market_cap": min_cap,
+            "min_turnover_usd": min_turnover,
+        }
+        self.store.append("discovery_snapshot", payload, producer="discovery",
+                          subject=day.isoformat(), effective_at=now)
+        message = result.summary(day.isoformat()) + (f", universe +{len(added)}"
+                                                     if added else "")
+        log.info(message)
+        self.notifier.notify(message, "control")
+        return {**payload, "universe_added": added}
 
     # -- steps -------------------------------------------------------------------
 
@@ -306,7 +415,7 @@ class Runtime:
             "degraded": list(correlation.degraded),
             "proposals": fired,
         }
-        info = self.calendar.session(to_et(now).date())
+        info = self.calendar.scheduled_session(to_et(now).date())
         close_dt = info.close_dt()
         if close_dt is not None and boundary == close_dt:
             out["daily_features"] = self.snapshot_daily_features(snapshot)
@@ -344,7 +453,7 @@ class Runtime:
             return None
         if not self.calendar.is_trading_day(et.date()):
             return None
-        close_dt = self.calendar.session(et.date()).close_dt()
+        close_dt = self.calendar.scheduled_session(et.date()).close_dt()
         if close_dt is None or et < close_dt:
             return None
         day_iso = et.date().isoformat()
@@ -410,6 +519,12 @@ class Runtime:
         if snapshot is None:
             report["skipped"] = "no portfolio snapshot — gateway down"
             return report
+        added = self._sync_universe()
+        if added:
+            report["universe_added"] = added
+        discovery = self.maybe_discover(now=now, snapshot=snapshot)
+        if discovery is not None:
+            report["discovery"] = discovery
         day = self.calendar.trading_session_date(now)
         if self._gap_day != day and self.calendar.is_regular_session(now):
             self._gap_day = day
@@ -477,9 +592,15 @@ def build_live(*, config_path: str | Path = DEFAULT_CONFIG_PATH,
         else:
             log.warning("notifications.telegram_enabled but telegram.bot_token/"
                         "chat_id missing from secrets — notifications log only")
+    client = None
+    api_key = secrets.get("qoder_cloud.api_key")
+    if api_key:
+        client = QcaClient(QcaTransport(cfg, api_key), BudgetLedger(cfg))
+    else:
+        log.warning("qoder_cloud.api_key missing — QCA agents disabled (abstain)")
     path = resolve_store_path(config_path, store_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    return Runtime(EvidenceStore(path), manager, session,
+    return Runtime(EvidenceStore(path), manager, session, client=client,
                    notifier=notifier, telegram=telegram, secrets=secrets)
 
 

@@ -725,3 +725,123 @@ def test_safety_reserve_is_bounded_not_an_exemption(env):
     did = e["store"].query(type="decision", limit=1)[0].id
     assert current_state(e["store"], did) == "abandoned"
     assert any("per-cycle token budget" in a for a in e["alerts"])
+
+
+# -- repeat-research cooldown --------------------------------------------------
+
+
+def _cycle_with(e, cycle_id, interp_ids=None):
+    return CycleInput(cycle_id=cycle_id, ticker="NVDA", lane="fast",
+                      interpretation_ids=interp_ids or [e["iid"]],
+                      source_item_ids=[e["sid"]],
+                      triggers=[{"kind": "interpretation", "priority": 0.8}])
+
+
+def test_repeat_cycle_without_new_evidence_skips_research(env):
+    e = env
+    orch = _orch_with_budget(e, **{"budgets.research_cooldown_seconds": 900})
+    orch.run(_cycle_with(e, "c-first"))
+    assert ("research_decision", "propose") in e["transport"].calls
+
+    e["transport"].calls.clear()
+    orch.run(_cycle_with(e, "c-repeat"))
+    assert e["transport"].calls == []
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert current_state(e["store"], did) == "abandoned"
+    reasons = [t.payload.get("reason", "") for t in
+               e["store"].query(type="decision_transition", subject=did, limit=100)]
+    assert any("research cooldown" in r for r in reasons)
+
+    # new evidence in the cycle bypasses the cooldown
+    cid = e["store"].append(
+        "interpretation", {"ticker": "NVDA", "relevant": True, "sentiment": "bullish",
+                           "category": "earnings", "thesis_impact": "supports",
+                           "importance": 0.8, "supporting_evidence": [], "uncertainty": 0.2,
+                           "abstain": False, "reasoning_summary": "more detail",
+                           "source_item_id": e["sid"], "source": "news"},
+        producer="test", subject=e["sid"], recorded_at=e["clock"]())
+    orch.run(_cycle_with(e, "c-new-evidence", [e["iid"], cid]))
+    assert ("research_decision", "propose") in e["transport"].calls
+
+    # the window expires even with no new evidence
+    e["transport"].calls.clear()
+    e["clock"].advance(901)
+    orch.run(_cycle_with(e, "c-expired"))
+    assert ("research_decision", "propose") in e["transport"].calls
+
+
+def test_risk_reducing_cycle_bypasses_research_cooldown(env):
+    e = env
+    orch = _orch_with_budget(e, **{"budgets.research_cooldown_seconds": 900})
+    orch.run(_cycle_with(e, "c-first"))
+    e["transport"].calls.clear()
+    reduce_cycle = CycleInput(
+        cycle_id="c-reduce", ticker="NVDA", lane="slow",
+        interpretation_ids=[e["iid"]], source_item_ids=[e["sid"]],
+        triggers=[{"kind": "leaderboard_reduce", "priority": 0.8}])
+    orch.run(reduce_cycle)
+    assert ("research_decision", "propose") in e["transport"].calls
+
+
+def test_safety_critical_cycle_bypasses_research_cooldown(env):
+    e = env
+    orch = _orch_with_budget(e, **{"budgets.research_cooldown_seconds": 900})
+    orch.run(_cycle_with(e, "c-first"))
+    e["transport"].calls.clear()
+    orch.run(_halt_cycle(e))
+    assert ("research_decision", "propose") in e["transport"].calls
+
+
+# -- critic skipped when a buy cannot execute ----------------------------------
+
+
+def test_critic_skipped_outside_regular_session(env):
+    e = env
+    e["clock"].t = datetime(2026, 11, 16, 17, 0, tzinfo=ET)
+    e["portfolio"].refresh()
+    e["orch"].run(e["cycle"])
+    assert ("research_decision", "propose") in e["transport"].calls
+    assert ("critic", "critique") not in e["transport"].calls
+
+
+def test_critic_still_runs_outside_session_when_extended_hours_enabled(env):
+    e = env
+    e["clock"].t = datetime(2026, 11, 16, 17, 0, tzinfo=ET)
+    e["portfolio"].refresh()
+    orch = _orch_with_budget(e, **{"market.allow_extended_hours": True})
+    orch.run(e["cycle"])
+    assert ("critic", "critique") in e["transport"].calls
+
+
+def test_critic_skipped_when_entry_gate_blocks(env):
+    e = env
+    orch = Orchestrator(e["store"], e["config"], e["client"], e["portfolio"],
+                        e["validator"], e["engine"], MarketCalendar(),
+                        trigger_engine=e["triggers"], now=e["clock"],
+                        alert=e["alerts"].append,
+                        entry_gate=lambda ticker: "rank 9 is outside the tradeable top 5")
+    orch.run(e["cycle"])
+    assert ("research_decision", "propose") in e["transport"].calls
+    assert ("critic", "critique") not in e["transport"].calls
+
+
+def test_critic_never_skipped_for_sell_even_when_entry_gate_blocks(env):
+    e = env
+    seed_position(e, "NVDA", 10.0)
+    e["transport"].prop = proposal(e["iid"], action="sell", target=0.0)
+    e["transport"].revised = proposal(e["iid"], action="sell", target=0.0)
+    orch = Orchestrator(e["store"], e["config"], e["client"], e["portfolio"],
+                        e["validator"], e["engine"], MarketCalendar(),
+                        trigger_engine=e["triggers"], now=e["clock"],
+                        alert=e["alerts"].append,
+                        entry_gate=lambda ticker: "rank 9 is outside the tradeable top 5")
+    orch.run(e["cycle"])
+    assert ("critic", "critique") in e["transport"].calls
+
+
+def test_critic_skipped_when_snapshot_is_stale(env):
+    e = env
+    e["clock"].advance(120)  # fixture refreshed at 10:00, stale window is 60s
+    e["orch"].run(e["cycle"])
+    assert ("research_decision", "propose") in e["transport"].calls
+    assert ("critic", "critique") not in e["transport"].calls

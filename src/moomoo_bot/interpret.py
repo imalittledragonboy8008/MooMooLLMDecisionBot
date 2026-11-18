@@ -5,8 +5,8 @@ repair, and (in S12) one critic revision never consume each other. Fan-out
 bounds are enforced here in application code, never by prompt: children
 interpret only, depth 1, fixed evidence budget + hard timeout each.
 
-shortcut: the default transport is unconfigured (abstain path) — live QCA
-HTTP wiring lands with S12/S17 integration; tests use a scripted transport.
+shortcut: the default transport is unconfigured (abstain path) — live QCA HTTP
+wiring is opt-in via runtime.build_live; tests use a scripted transport.
 The client never reads Secrets: credentials/account ids cannot enter context.
 """
 

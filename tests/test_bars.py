@@ -167,9 +167,11 @@ def test_payload_is_json_native():
 def test_schema_addition_is_additive_only():
     assert RECORD_TYPES[:len(LEGACY_TYPES)] == LEGACY_TYPES
     assert set(RECORD_TYPES) - set(LEGACY_TYPES) == {
-        "bar", "leaderboard_snapshot", "correlation_snapshot", "digest"}
+        "bar", "leaderboard_snapshot", "correlation_snapshot", "digest",
+        "discovery_snapshot"}
     st = store()
-    for rtype in ("bar", "leaderboard_snapshot", "correlation_snapshot", "digest"):
+    for rtype in ("bar", "leaderboard_snapshot", "correlation_snapshot", "digest",
+                  "discovery_snapshot"):
         rid = st.append(rtype, {"ticker": "NVDA"}, producer="test", subject="NVDA",
                         effective_at=NOW, recorded_at=NOW)
         rec = st.get(rid)
@@ -324,6 +326,17 @@ def test_kline_row_without_timestamp_or_close_is_dropped():
     mcp = StubMCP({"quote_cur_kline": {"ret_code": 0, "data": {"kline_list": rows}}})
     bars = MoomooMCPClient(mcp).get_cur_bars("NVDA", 3)
     assert len(bars) == 1 and bars[0].close == 156.14
+
+
+def test_live_kline_uses_short_field_names():
+    # the live MCP backend returns close/open/high/low (observed 2026-11-17)
+    rows = [{"code": "US.NVDA", "time_key": 1794861000000, "open": 155.625,
+             "high": 155.75, "low": 155.18, "close": 155.5198,
+             "volume": 7766950, "turnover": 1207464138.158}]
+    mcp = StubMCP({"quote_cur_kline": {"ret_code": 0, "data": {"kline_list": rows}}})
+    bars = MoomooMCPClient(mcp).get_cur_bars("NVDA", 1)
+    assert len(bars) == 1
+    assert (bars[0].open, bars[0].close) == (155.625, 155.5198)
 
 
 def test_duplicate_kline_rows_collapse_to_one_bar():

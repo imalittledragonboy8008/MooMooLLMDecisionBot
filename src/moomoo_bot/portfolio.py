@@ -76,6 +76,7 @@ class PortfolioState:
         self._stale_reported = False
         self._subscribed = False
         self._quote_failed: set[str] = set()
+        self._quote_batch_failed = False
         if calendar is not None:
             calendar.set_broker_provider(self._broker_market_state)
 
@@ -83,6 +84,16 @@ class PortfolioState:
 
     def snapshot(self) -> PortfolioSnapshot | None:
         return self._snapshot
+
+    def set_tickers(self, tickers: list[str]) -> None:
+        """Adopt a changed universe without a restart. The next refresh
+        re-subscribes; quotes for names leaving the list stop being polled."""
+        tickers = list(dict.fromkeys(tickers))
+        if tickers == self._tickers:
+            return
+        self._tickers = tickers
+        self._subscribed = False
+        self._quote_failed.clear()
 
     @property
     def connected(self) -> bool:
@@ -126,26 +137,39 @@ class PortfolioState:
             self._check_staleness(now)
             return self._snapshot
 
-        # One bad ticker must not freeze the whole snapshot: isolate per-ticker
-        # quote failures and keep the last known quote for the failed ticker.
+        # One batch quote call: the broker's quota rejects per-symbol polling past
+        # ~4 new symbols per window (observed live 2026-11-17). Rows the batch does
+        # not return keep their last known quote.
         quotes: dict[str, Quote] = {}
         fresh: dict[str, Quote] = {}
+        batch_failed = False
+        try:
+            rows = self._session.get_quotes(self._tickers)
+        except NotConnectedError as exc:
+            self._enter_no_new_entries(f"gateway down: {exc}")
+            return self._snapshot
+        except BrokerError as exc:
+            batch_failed = True
+            if not self._quote_batch_failed:
+                self._quote_batch_failed = True
+                log.warning("quote batch failed: %s — keeping last known quotes", exc)
+            rows = []
+        else:
+            self._quote_batch_failed = False
+        for quote in rows:
+            if quote.ticker in self._tickers:
+                quotes[quote.ticker] = fresh[quote.ticker] = quote
         for ticker in self._tickers:
-            try:
-                quote = self._session.get_quote(ticker)
-            except NotConnectedError as exc:
-                self._enter_no_new_entries(f"gateway down: {exc}")
-                return self._snapshot
-            except BrokerError as exc:
-                if ticker not in self._quote_failed:
-                    self._quote_failed.add(ticker)
-                    log.warning("quote failed for %s: %s — keeping last known quote",
-                                ticker, exc)
-                if self._snapshot is not None and ticker in self._snapshot.quotes:
-                    quotes[ticker] = self._snapshot.quotes[ticker]
-            else:
+            if ticker in fresh:
                 self._quote_failed.discard(ticker)
-                quotes[ticker] = fresh[ticker] = quote
+            elif not batch_failed and ticker not in self._quote_failed:
+                self._quote_failed.add(ticker)
+                log.warning("quote failed for %s: missing from batch — "
+                            "keeping last known quote", ticker)
+        if self._snapshot is not None:
+            for ticker in self._tickers:
+                if ticker not in quotes and ticker in self._snapshot.quotes:
+                    quotes[ticker] = self._snapshot.quotes[ticker]
 
         if self._disconnected:
             log.info("gateway recovered — resuming state refresh")

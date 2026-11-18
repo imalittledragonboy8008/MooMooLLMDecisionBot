@@ -21,8 +21,8 @@ from helpers import (DAY, HALF_DAY, Clock, add_news, analyst_report, config_with
                      critic_report, fake_session, pm_report, session_bars, store)
 from moomoo_bot.baskets import BasketManager
 from moomoo_bot.broker.fake import FakeBroker
-from moomoo_bot.broker.types import BrokerError, OrderRequest
-from moomoo_bot.calendar import MarketCalendar
+from moomoo_bot.broker.types import BrokerError, OrderRequest, ScreenRow
+from moomoo_bot.calendar import MarketCalendar, SessionInfo
 from moomoo_bot.clock import to_utc_iso
 from moomoo_bot.config import ConfigManager
 from moomoo_bot.feeds import FeedItem
@@ -190,6 +190,12 @@ def test_bar_boundary_utc_input_is_converted_to_et():
     assert bar_boundary(now, CALENDAR, 15) == DAY.replace(hour=10, minute=0)
 
 
+def test_bar_boundary_ignores_broker_after_hours_state():
+    c = MarketCalendar(lambda d: SessionInfo(d, is_open=False, source="broker"))
+    after_close = DAY.replace(hour=16, minute=30)
+    assert bar_boundary(after_close, c, 15) == DAY.replace(hour=16, minute=0)
+
+
 # -- lifecycle ------------------------------------------------------------------
 
 
@@ -204,13 +210,13 @@ def test_start_refuses_without_a_pinned_paper_account(env):
 def test_start_connects_reconciles_and_backfills(env):
     rt = env.runtime
     out = rt.start()
-    assert out["paper_acc_id"] == 5830191
+    assert out["paper_acc_id"] == 5827152
     assert set(out["recovery"]) >= {"matched", "ambiguous"}
     assert rt.started and rt.execution.ready
     assert sum(out["backfill"].values()) > 0
     bars = env.store.query(type="bar", subject="NVDA", limit=1000)
     assert bars and all(b.payload["completed"] for b in bars)
-    assert any("5830191" in m for m in rt.notifier.sent)
+    assert any("5827152" in m for m in rt.notifier.sent)
 
 
 def test_restart_recovers_before_any_submission(env):
@@ -692,3 +698,40 @@ def test_operator_kill_works_while_the_gateway_is_down(env):
     assert report["operator_commands"] == ["kill"]
     assert rt.control_state.killed
     assert report["state_fresh"] is False  # broker unreachable, command still landed
+
+
+# -- universe discovery -------------------------------------------------------------
+
+
+def test_discovery_rewrites_baskets_and_adopts_names(env):
+    rows = [ScreenRow("AAPL", turnover_usd=9e9, range_pct=1.2),
+            ScreenRow("XYZ", turnover_usd=8e9, range_pct=3.5),
+            ScreenRow("NVDA", turnover_usd=7e9, range_pct=3.0),
+            ScreenRow("KO", turnover_usd=6e9, range_pct=0.8)]
+    cfg = config_with(universe__tickers=TICKERS, discovery__active_names=3,
+                      discovery__min_candidates=3)
+    rt = make_runtime(env, config=cfg, screener=lambda **kw: rows)
+
+    out = rt.tick()["discovery"]
+    assert out["active"] == ["AAPL", "NVDA", "XYZ"]
+    assert out["rewrote"] is True
+    baskets = env.baskets.current().baskets
+    assert list(baskets["low_vol"]) == ["AAPL"]
+    assert list(baskets["high_vol"]) == ["NVDA", "XYZ"]
+    assert list(baskets["broad_etf"]) == ["SPY"]        # fixed basket untouched
+    assert {"AAPL", "XYZ"} <= set(rt.tickers)            # hot-adopted this tick
+    assert {"AAPL", "XYZ"} <= set(rt.portfolio._tickers)
+    assert env.store.latest("discovery_snapshot", DAY.date().isoformat()) is not None
+    assert any("discovery 2026-11-16" in m for m in rt.notifier.sent)
+    assert rt.maybe_discover(now=env.clock()) is None    # once per trading day
+
+
+def test_discovery_keeps_the_universe_when_the_screen_is_too_thin(env):
+    before = env.baskets.current().baskets
+    cfg = config_with(universe__tickers=TICKERS, discovery__min_candidates=5)
+    rt = make_runtime(env, config=cfg,
+                      screener=lambda **kw: [ScreenRow("AAPL", turnover_usd=9e9)])
+    out = rt.maybe_discover(now=env.clock())
+    assert "error" in out
+    assert env.baskets.current().baskets == before
+    assert any("discovery failed" in a for a in env.alerts)

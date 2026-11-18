@@ -25,6 +25,18 @@ class Quote:
 
 
 @dataclass(frozen=True)
+class ScreenRow:
+    """One screener result. Values are the bot's own units (USD, percent), not
+    the screener's pre-scaled integers."""
+
+    ticker: str
+    price: float | None = None
+    market_cap: float | None = None
+    turnover_usd: float | None = None       # average daily dollar volume, 5 sessions
+    range_pct: float | None = None          # 20-session high-low range, percent
+
+
+@dataclass(frozen=True)
 class Bar:
     """One intraday OHLCV bar (plan P1).
 

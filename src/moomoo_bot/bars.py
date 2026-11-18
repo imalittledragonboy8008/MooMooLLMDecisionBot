@@ -73,7 +73,7 @@ def bar_from_payload(payload: dict) -> Bar:
 
 def in_regular_session(bar: Bar, calendar: MarketCalendar) -> bool:
     et_end = to_et(bar.end)
-    info = calendar.session(et_end.date())
+    info = calendar.scheduled_session(et_end.date())
     open_dt, close_dt = info.open_dt(), info.close_dt()
     if open_dt is None or close_dt is None:
         return False

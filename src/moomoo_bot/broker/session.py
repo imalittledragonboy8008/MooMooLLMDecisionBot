@@ -28,6 +28,7 @@ from .types import (
     OrderStatus,
     Position,
     Quote,
+    ScreenRow,
 )
 
 log = logging.getLogger(__name__)
@@ -136,8 +137,19 @@ class BrokerSession:
     def get_quote(self, ticker: str) -> Quote:
         return self._call("quote", "get_quote", ticker)
 
+    def get_quotes(self, tickers: list[str]) -> list[Quote]:
+        return self._call("quote", "get_quotes", tickers)
+
     def get_instrument_info(self, tickers: list[str]) -> list[InstrumentInfo]:
         return self._call("quote", "get_instrument_info", tickers)
+
+    @property
+    def screener_available(self) -> bool:
+        """Discovery is optional: a transport without a screener simply skips it."""
+        return callable(getattr(self._t, "screen_us_stocks", None))
+
+    def screen_us_stocks(self, **kwargs) -> list[ScreenRow]:
+        return self._call("quote", "screen_us_stocks", **kwargs)
 
     # -- intraday bars (plan P1) ----------------------------------------------------
 

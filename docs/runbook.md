@@ -1,8 +1,11 @@
 # Operator runbook — moomoo-bot paper runtime (S17)
 
-Paper only. Every order goes to the pinned competition account
-`broker.paper_acc_id: 5830191` ("Moomoo x Qoder AI Paper Trading Agent Challenge");
-the transport fails closed on any other account. There is no live-trading path.
+Paper only. Every order goes to the single account pinned in
+`broker.paper_acc_id` — currently `5827152` ("US Margin Account [Paper
+Trading]", the generic test book; switched 2026-11-18). The competition book on
+the current login is `5829978` ("Moomoo x Qoder AI Paper Trading Agent
+Challenge") — restore that pin before the contest. The transport fails closed on
+any other account. There is no live-trading path.
 
 ## Start
 
@@ -24,8 +27,8 @@ double-submit an order that was in flight during a crash.
 store exits with an error before connecting. The lock is released by the OS even
 on `kill -9` — there is no stale lock to clean up.
 
-Secrets (`config/secrets.yaml`): `qoder_cloud.api_key` + `workspace_id` for the
-moomoo MCP proxy and QCA agents; `telegram.bot_token` + `chat_id` for
+Secrets (`config/secrets.yaml`): `qoder_cloud.api_key` (Qoder personal access
+token) for the moomoo MCP proxy and QCA agents; `telegram.bot_token` + `chat_id` for
 notifications and commands; `alpaca.api_key_id` + `api_secret_key` for the
 Alpaca News feed (read-only market data; no Alpaca trading). Secrets never enter
 agent context, config snapshots, or logs.

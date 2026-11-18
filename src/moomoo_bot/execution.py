@@ -4,8 +4,8 @@ startup recovery (PRD §10/§6.4, plan S11).
 The broker is the authoritative fill ledger; the intent ledger records
 attempts only. "Unknown is a state, not a retry": an undetermined order
 blocks that ticker's entries until reconciled, never blindly resubmitted.
-Gate 2 is pending (docs/gate-findings.md) ⇒ intent-ledger reconciliation
-with operator confirmation for ambiguous matches is MANDATORY.
+Gate 2 fails (docs/gate-findings.md: duplicates not rejected) ⇒ intent-ledger
+reconciliation with operator confirmation for ambiguous matches is MANDATORY.
 Only `approved` decisions may create orders; risk/flatten exits are authored
 deterministically and bypass the agent path (§9.4).
 """

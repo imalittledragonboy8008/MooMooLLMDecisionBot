@@ -449,6 +449,18 @@ def test_quote_without_timestamp_fails_closed():
         MoomooMCPClient(mcp).get_quote("NVDA")
 
 
+def test_batch_quote_maps_all_rows_in_one_call():
+    mcp = StubMCP({"quote_stock_quote": {"ret_code": 0, "data": {"quote_list": [
+        {"code": "US.NVDA", "last_price": 153.595, "volume": 247593501,
+         "data_time": 1794944821779},
+        {"code": "US.AMD", "last_price": 491.2105, "volume": 24171563,
+         "data_time": 1794944821317}]}}})
+    quotes = MoomooMCPClient(mcp).get_quotes(["NVDA", "AMD"])
+    assert [q.ticker for q in quotes] == ["NVDA", "AMD"]
+    assert (quotes[0].price, quotes[1].price) == (153.595, 491.2105)
+    assert mcp.calls[-1][1]["code_list"] == ["US.NVDA", "US.AMD"]
+
+
 def test_account_and_positions_mapping():
     mcp = StubMCP({
         "sim_trade_account_list": _accounts(),

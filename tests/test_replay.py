@@ -157,7 +157,10 @@ def _close_replays():
 
 
 def run_replay(bars, **kw):
-    """Run one path and keep the store open so the test can audit the evidence."""
+    """Run one path and keep the store open so the test can audit the evidence.
+    Baskets are pinned: discovery rewrites the live file once per trading day, and
+    a scenario must replay the classification it was written against."""
+    kw.setdefault("baskets", {"high_vol": sorted(bars)})
     replay = BarReplay(bars, transport=ReplayTransport(), **kw)
     _OPEN.append(replay)
     return replay.run(), replay
@@ -257,7 +260,8 @@ def test_replay_clock_never_goes_backwards():
 def test_replay_drives_the_live_path_and_writes_only_to_its_own_store():
     bars = independent_bars()
     replay = BarReplay(bars, transport=ReplayTransport(),
-                       news=news_at(sorted(bars), session_starts([DAY])[0]))
+                       news=news_at(sorted(bars), session_starts([DAY])[0]),
+                       baskets={"high_vol": sorted(bars)})
     try:
         report = replay.run()
         assert replay.store.path == ":memory:"
@@ -477,7 +481,8 @@ def test_recorded_bars_round_trips_a_replay():
         reread = recorded_bars(again, sorted(bars), now=replay.clock())
         assert {t: [b.end for b in bs] for t, bs in reread.items()} == \
             {t: [b.end for b in bs] for t, bs in bars.items()}
-        second = BarReplay(reread, transport=ReplayTransport(), news=news)
+        second = BarReplay(reread, transport=ReplayTransport(), news=news,
+                           baskets={"high_vol": sorted(reread)})
         try:
             assert second.run()["final_equity"] == report["final_equity"]
         finally:

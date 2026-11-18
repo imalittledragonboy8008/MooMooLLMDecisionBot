@@ -180,6 +180,7 @@ class Orchestrator:
                  portfolio: PortfolioState, validator: ProposalValidator,
                  execution: Any, calendar: MarketCalendar, *,
                  trigger_engine: Any = None,
+                 entry_gate: Callable[[str], str | None] | None = None,
                  now: Callable[[], datetime] = now_utc,
                  alert: Callable[[str], None] | None = None):
         self._store = store
@@ -190,11 +191,14 @@ class Orchestrator:
         self._execution = execution
         self._calendar = calendar
         self._triggers = trigger_engine
+        self._entry_gate = entry_gate
         self._now = now
         self._alert = alert
         self._builder = ContextBuilder(store, portfolio, now=now)
         self._thesis = ThesisLog(store, portfolio, now=now)
         self._reviews_fired: set[tuple[str, str]] = set()
+        # shortcut: cooldown memory resets on restart; one extra research pass per ticker
+        self._research_seen: dict[str, tuple[datetime, frozenset[str]]] = {}
 
     def _current_config(self) -> ConfigSnapshot:
         # a cycle grabs the snapshot once at start and validates against it for
@@ -264,6 +268,18 @@ class Orchestrator:
                 self._notify(f"cycle {cycle.cycle_id} abstained: token budget exhausted")
                 return
 
+            cooldown = float(config.get("budgets.research_cooldown_seconds", 0))
+            reason = self._cooldown_reason(cycle, started_at, cooldown, safety_critical)
+            if reason is not None:
+                cyc.decision_id = create_decision(
+                    self._store, producer="orchestrator", trigger=trigger,
+                    config_snapshot=config.as_dict(), evidence_ids=evidence_ids,
+                    ticker=cycle.ticker, recorded_at=started_at)
+                self._transition(cyc, "abandoned", actor="orchestrator", reason=reason)
+                log.info("cycle %s skipped: %s", cycle.cycle_id, reason)
+                return
+            self._research_seen[cycle.ticker] = (started_at, frozenset(evidence_ids))
+
             self._invalidate_contradicted(cycle)
             context = self._builder.build(cycle, config)
             cyc.reference_price = context["quote"]["price"] if context["quote"] else None
@@ -317,6 +333,12 @@ class Orchestrator:
             return raw  # invalid shape: validation/repair owns the one repair (§8.1)
         if not self._critic_applies(raw, cyc.config, gov):
             return raw
+        if raw.get("action") == "buy":
+            blocked = self._entry_block_reason(cyc)
+            if blocked is not None:
+                # the entry cannot execute anyway; spend no critic tokens on it
+                log.info("critic skipped for %s: %s", cyc.ticker, blocked)
+                return raw
         try:
             findings = self._dispatch(cyc, "critic", "critique", {**context, "proposal": raw})
         except AgentError as exc:
@@ -561,6 +583,45 @@ class Orchestrator:
         if applies and gov["critic_large_only"] and not self._is_large(raw, config):
             applies = False
         return applies
+
+    def _cooldown_reason(self, cycle: CycleInput, now: datetime, cooldown: float,
+                         safety_critical: bool) -> str | None:
+        """Skip repeat research for a ticker unless a trigger is safety-critical,
+        risk-reducing, or carries evidence not seen by the last research run."""
+        if cooldown <= 0 or safety_critical:
+            return None
+        if any(t.get("kind") in RISK_REDUCING_KINDS for t in cycle.triggers):
+            return None
+        last = self._research_seen.get(cycle.ticker)
+        if last is None:
+            return None
+        last_at, seen = last
+        new_ids = set(cycle.interpretation_ids) | set(cycle.source_item_ids)
+        if new_ids - seen:
+            return None
+        age = (now - last_at).total_seconds()
+        if age >= cooldown:
+            return None
+        return (f"research cooldown: {cycle.ticker} researched {age:.0f}s ago "
+                f"with no new evidence (cooldown {cooldown:.0f}s)")
+
+    def _entry_block_reason(self, cyc: _Cycle) -> str | None:
+        """Why a buy proposal cannot execute if validated now. Used only to skip
+        the critic; validation remains the authority on rejection."""
+        if (not cyc.config.get("market.allow_extended_hours", False)
+                and not self._calendar.is_regular_session(self._now())):
+            return "outside regular session"
+        if not self._portfolio.entries_allowed():
+            return "entries blocked: gateway down or stale state"
+        stale = float(cyc.config.get("state.state_stale_seconds", 60))
+        age = self._portfolio.quote_age_seconds(cyc.ticker)
+        if age is None or age > stale:
+            return f"stale or missing quote for {cyc.ticker}"
+        if self._entry_gate is not None:
+            why = self._entry_gate(cyc.ticker)
+            if why:
+                return f"entry gate: {why}"
+        return None
 
     def _invalidate_contradicted(self, cycle: CycleInput) -> None:
         ticker = cycle.ticker
