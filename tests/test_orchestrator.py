@@ -11,7 +11,7 @@ import pytest
 from moomoo_bot.broker.fake import FakeBroker
 from moomoo_bot.broker.rate_limit import RateLimiter
 from moomoo_bot.broker.session import BrokerSession
-from moomoo_bot.broker.types import OrderRequest
+from moomoo_bot.broker.types import NotConnectedError, OrderRequest
 from moomoo_bot.calendar import MarketCalendar
 from moomoo_bot.clock import ET, parse_utc
 from moomoo_bot.config import ConfigSnapshot
@@ -650,7 +650,7 @@ def test_critic_and_revision_receive_validated_analysts(env):
     assert contexts["critique"]["analyst_outputs"] == contexts["revise"]["analyst_outputs"]
 
 
-@pytest.mark.parametrize("fault", ["shape", "ticker", "citation", "extra_field"])
+@pytest.mark.parametrize("fault", ["shape", "ticker", "extra_field"])
 def test_invalid_analyst_is_logged_and_not_used(env, fault):
     e = env
     original = e["transport"].dispatch
@@ -662,8 +662,6 @@ def test_invalid_analyst_is_logged_and_not_used(env, fault):
                 raw = []
             elif fault == "ticker":
                 raw["ticker"] = "MADE_UP"
-            elif fault == "citation":
-                raw["material_events"][0]["evidence_ids"] = ["e99"]
             else:
                 raw["action"] = "buy"
         return raw, tokens
@@ -676,6 +674,45 @@ def test_invalid_analyst_is_logged_and_not_used(env, fault):
     output = next(r.payload for r in e["store"].query(type="extraction", limit=200)
                   if r.payload.get("agent_role") == "news_macro_analyst")
     assert output["error"]
+
+
+def test_unknown_analyst_citations_are_stripped_without_a_repair(env):
+    e = env
+    original = e["transport"].dispatch
+
+    def dispatch(role, task, context, timeout):
+        raw, tokens = original(role, task, context, timeout)
+        if role == "news_macro_analyst" and task == "analyze":
+            raw["material_events"][0]["evidence_ids"] = ["e99"]
+        return raw, tokens
+
+    e["transport"].dispatch = dispatch
+    e["orch"].run(e["cycle"])
+    context = next(c for _, task, c in e["transport"].contexts if task == "propose")
+    output = context["analyst_outputs"]["news_macro_analyst"]
+    assert output["material_events"][0]["evidence_ids"] == []
+    assert ("news_macro_analyst", "repair") not in e["transport"].calls
+    dropped = [r.payload for r in e["store"].query(type="extraction", limit=200)
+               if r.payload.get("kind") == "evidence_ids_dropped"]
+    assert dropped and dropped[0]["output"]["dropped_evidence_ids"] == ["e99"]
+
+
+def test_string_factor_lists_are_coerced_without_a_repair(env):
+    e = env
+    original = e["transport"].dispatch
+
+    def dispatch(role, task, context, timeout):
+        raw, tokens = original(role, task, context, timeout)
+        if role == "fundamental_analyst" and task == "analyze":
+            raw["positive_factors"] = ["datacenter demand"]
+        return raw, tokens
+
+    e["transport"].dispatch = dispatch
+    e["orch"].run(e["cycle"])
+    context = next(c for _, task, c in e["transport"].contexts if task == "propose")
+    output = context["analyst_outputs"]["fundamental_analyst"]
+    assert output["positive_factors"] == [{"factor": "datacenter demand", "evidence_ids": []}]
+    assert ("fundamental_analyst", "repair") not in e["transport"].calls
 
 
 def test_analyst_schema_failure_gets_one_repair(env):
@@ -1005,9 +1042,23 @@ def test_critic_never_skipped_for_sell_even_when_entry_gate_blocks(env):
     assert ("critic", "critique") in e["transport"].calls
 
 
-def test_critic_skipped_when_snapshot_is_stale(env):
+def test_stale_snapshot_is_refreshed_so_the_critic_runs(env):
     e = env
     e["clock"].advance(120)  # fixture refreshed at 10:00, stale window is 60s
+    e["orch"].run(e["cycle"])
+    assert ("research_decision", "propose") in e["transport"].calls
+    assert ("critic", "critique") in e["transport"].calls  # agent latency, not a gateway outage
+
+
+def test_critic_skipped_when_gateway_is_down(env):
+    e = env
+    e["clock"].advance(120)
+
+    def refuse():
+        raise NotConnectedError("gateway down")
+
+    e["fake"].connect = refuse
+    e["fake"].drop_connection()
     e["orch"].run(e["cycle"])
     assert ("research_decision", "propose") in e["transport"].calls
     assert ("critic", "critique") not in e["transport"].calls

@@ -206,6 +206,7 @@ class Runtime:
             ticker, {"kind": "reconciliation_anomaly", "reason": reason,
                      "safety_critical": True}, lane="fast")
         self.client = client or QcaClient(UnconfiguredTransport(), BudgetLedger(cfg, now=now))
+        self.client.keepalive = self._keep_quotes_fresh
         self.risk = RiskEngine(store, cfg, self.portfolio, self.calendar, self.execution,
                                client=self.client, trigger_engine=self.triggers,
                                now=now, alert=self._alert)
@@ -226,7 +227,8 @@ class Runtime:
         self.control_state = self.controls.control_state
         self.feeds = FeedRunner(
             store, build_connectors(cfg, secrets or Secrets()) if connectors is None
-            else connectors, now=now)
+            else connectors, now=now,
+            max_item_age_seconds=float(cfg.get("feeds.max_item_age_seconds", 604800)))
         self.worker = InterpretationWorker(cfg, self.client, store, http_get=http_get,
                                            now=now, laya=self.laya)
         self.daily = FeatureEngine(cfg, self.calendar, store, now=now)
@@ -371,15 +373,22 @@ class Runtime:
         appended = self.feeds.poll_once()
         self._last_feed_poll = now
         limit = int(self.config.get("runtime.feed_scan_limit", 200))
-        pending = [rec for rec in reversed(self.store.query(type="feed_item", limit=limit))
+        # Newest by event time first: a first poll can ingest an RSS backlog of
+        # months-old wire items, and ingestion order alone would let them
+        # consume the whole per-tick LLM budget while fresh news waits. The
+        # window is applied AFTER sorting — a recorded_at window drops the
+        # freshest items whenever one poll ingests more than the limit.
+        pending = [rec for rec in self.store.query(type="feed_item", limit=10000)
                    if self.store.latest("extraction", subject=rec.id) is None]
+        pending.sort(key=lambda rec: rec.effective_at, reverse=True)
+        candidates = pending[:limit]
         # A backlog of old news can otherwise hold one synced tick for many
         # minutes (LLM calls), delaying risk exits and every later broker write.
         budget = float(self.config.get("runtime.feed_interpret_seconds", 120))
         deadline = time.monotonic() + budget
         interpreted = 0
         processed = 0
-        for rec in pending:
+        for rec in candidates:
             if time.monotonic() >= deadline:
                 break
             processed += 1
@@ -450,15 +459,34 @@ class Runtime:
         self._feature_day = day
         return [self.daily.compute(ticker, snapshot) for ticker in self.tickers]
 
+    def _keep_quotes_fresh(self) -> None:
+        """Called by QcaClient before every agent attempt: LLM waits run for
+        minutes and blocked every other tick phase (312s quote gap, soak
+        2026-11-19). Skipped while disconnected — ensure_fresh would otherwise
+        pay the gateway's reconnect backoff once per attempt."""
+        if self.portfolio.connected:
+            self.portfolio.ensure_fresh()
+
     def run_cycles(self) -> list[str]:
+        """Bound the LLM work inside one tick: cycles run synchronously for
+        minutes each, and unbounded back-to-back cycles starved the tick loop —
+        no quote refresh or bar close for 19 minutes during a live soak.
+        The budget is wall time; at least one cycle always runs."""
         cap = int(self.config.get("runtime.max_cycles_per_tick", 8))
+        budget = float(self.config.get("runtime.cycles_budget_seconds", 240))
+        started = time.monotonic()
         ran: list[str] = []
         for _ in range(max(1, cap)):
+            if ran and time.monotonic() - started >= budget:
+                log.info("cycle budget %.0fs spent — remaining cycles wait for the next tick",
+                         budget)
+                break
             cycle = self.triggers.dequeue()
             if cycle is None:
                 break
             self.orchestrator.run(cycle)
             ran.append(cycle.cycle_id)
+            self.portfolio.refresh()  # quotes/state must not age out while cycles hold the tick
         return ran
 
     def maybe_emit_digest(self, *, now: datetime | None = None) -> str | None:

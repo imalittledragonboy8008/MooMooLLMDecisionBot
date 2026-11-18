@@ -121,7 +121,12 @@ class BrokerSession:
                 # One supervised reconnect attempt, then fail closed.
                 if not self.reconnect():
                     raise NotConnectedError(f"gateway down; {method} fails closed")
-            self._rl.acquire(kind)
+            try:
+                self._rl.acquire(kind)
+            except TimeoutError as exc:
+                # the limiter is part of the broker contract: callers already
+                # handle BrokerError (bars sweep, quotes, orders), not TimeoutError
+                raise RateLimitError(f"rate limiter: {exc}") from exc
             try:
                 return fn(*args, **kwargs)
             except NotConnectedError:

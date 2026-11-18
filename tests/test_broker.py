@@ -17,6 +17,7 @@ from moomoo_bot.broker import (
     MoomooMCPClient,
     NotConnectedError,
     OrderRequest,
+    RateLimitError,
     RateLimiter,
 )
 from moomoo_bot.clock import UTC, now_et
@@ -319,7 +320,7 @@ def test_limiter_timeout_raises():
     s = BrokerSession(FakeBroker(), rate_limiter=rl)
     s.connect()
     s.submit_order(OrderRequest("NVDA", "buy", 1, "market", "c1"))  # takes the slot
-    with pytest.raises(TimeoutError):
+    with pytest.raises(RateLimitError):  # limiter waits stay in the BrokerError contract
         s.submit_order(OrderRequest("NVDA", "buy", 1, "market", "c2"))  # wait > 60s deadline
 
 

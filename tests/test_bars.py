@@ -3,6 +3,7 @@ fake broker and the live-captured payload shape, and additive schema invariants.
 """
 
 from datetime import date, datetime, timedelta
+import time
 
 import pytest
 
@@ -493,6 +494,16 @@ def test_penalty_recovers_after_a_quiet_period():
     assert limiter._allowance("quote")[0] == 18
     limiter._penalty_at["quote"] -= 600  # ten more quiet minutes
     assert limiter._allowance("quote")[0] == 30
+
+
+def test_penalty_pauses_for_the_full_server_window():
+    from moomoo_bot.broker.rate_limit import RateLimiter
+
+    limiter = RateLimiter({"quote": (30, 30.0)})
+    before = time.monotonic()
+    limiter.penalize("quote")
+    # a short retry lands in the same exhausted -11 window and burns the budget again
+    assert limiter._cooldown_until - before >= 29.0
 
 
 def test_rate_limited_order_is_never_retried():

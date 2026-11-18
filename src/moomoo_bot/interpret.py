@@ -94,10 +94,13 @@ class UnconfiguredTransport:
 
 class QcaClient:
     def __init__(self, transport: AgentTransport, ledger: BudgetLedger, *,
-                 retries: int = 2):
+                 retries: int = 2, keepalive: Callable[[], None] | None = None):
         self._transport = transport
         self.ledger = ledger
         self._retries = retries
+        # Agent waits run for minutes inside the synchronous tick; refreshing
+        # the portfolio snapshot between attempts keeps quote gaps bounded.
+        self.keepalive = keepalive
 
     def dispatch(self, role: str, task: str, context: dict[str, Any], *,
                  timeout: float) -> dict[str, Any]:
@@ -106,6 +109,8 @@ class QcaClient:
         for _ in range(self._retries + 1):
             if self.ledger.remaining() <= 0:
                 raise AgentError("token budget exhausted")
+            if self.keepalive is not None:
+                self.keepalive()
             try:
                 result, usage = self._transport.dispatch(role, task, context, timeout)
                 self.ledger.debit(usage)

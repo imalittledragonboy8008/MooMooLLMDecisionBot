@@ -331,7 +331,7 @@ class ProposalValidator:
             return ValidationResult(False, [f"citation: {v}" for v in violations],
                                     repairable=True)
 
-        snapshot = self._portfolio.snapshot()
+        snapshot = self._portfolio.ensure_fresh()
         if snapshot is None or not snapshot.is_fresh(self._now(), self._stale_seconds):
             return ValidationResult(False, ["stale or missing portfolio snapshot"])
         age = self._portfolio.quote_age_seconds(proposal.ticker)

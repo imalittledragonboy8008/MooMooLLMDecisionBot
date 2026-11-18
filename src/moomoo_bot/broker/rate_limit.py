@@ -75,8 +75,10 @@ class RateLimiter:
             self._sleep(min(wait, 0.25))
 
     def penalize(self, kind: str, cooldown: float | None = None) -> None:
-        """A -11 means our budget math was wrong: halve the bucket and pause every
-        caller briefly. The bucket creeps back 10% per quiet minute so one bad
+        """A -11 means our budget math was wrong: halve the bucket and pause
+        callers. The pause spans the full server window — a short retry lands in
+        the same exhausted window and burns the allowance again (live soak
+        2026-11-19). The bucket creeps back 10% per quiet minute so one bad
         window (another process sharing the account quota) does not degrade the
         whole session."""
         bucket = self._bucket(kind)
@@ -86,7 +88,7 @@ class RateLimiter:
             window = self._limits[bucket][1]
             self._penalty[bucket] = max(0.25, self._penalty.get(bucket, 1.0) * 0.5)
             self._penalty_at[bucket] = time.monotonic()
-            pause = cooldown if cooldown is not None else min(10.0, max(2.0, window * 0.2))
+            pause = cooldown if cooldown is not None else window
             self._cooldown_until = max(self._cooldown_until, time.monotonic() + pause)
 
 

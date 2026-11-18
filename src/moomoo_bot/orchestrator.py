@@ -46,6 +46,20 @@ class _CycleBudgetExceeded(Exception):
 _STOP = object()  # critic loop says: do not validate this cycle
 
 
+def _coerce_analyst_drift(role: str, result: Any) -> Any:
+    """Live drift (soak 2026-11-19): fundamental factor lists arrive as plain
+    strings. Wrap them in the contract shape instead of paying an LLM repair."""
+    if role != "fundamental_analyst" or not isinstance(result, dict):
+        return result
+    out = dict(result)
+    for key in ("positive_factors", "negative_factors"):
+        items = out.get(key)
+        if isinstance(items, list):
+            out[key] = [{"factor": item, "evidence_ids": []} if isinstance(item, str)
+                        else item for item in items]
+    return out
+
+
 @dataclass
 class _Cycle:
     """Per-cycle state: pinned config, allowance, and per-role usage (§12)."""
@@ -573,14 +587,15 @@ class Orchestrator:
 
     def _validated_analyst(self, cyc: _Cycle, role: str, result: Any,
                            context: dict) -> Any:
-        """One repair attempt for a contract miss, then accept an otherwise
-        valid report with unknown citations stripped (audited, never silent).
-        A live soak lost 6 of 40 analyst outputs to exactly these drifts."""
+        """One repair attempt for a schema miss; unknown citations are stripped
+        on the first pass (audited, never silent) instead of buying a repair —
+        a live soak lost 6 of 40 analyst outputs to exactly these drifts."""
         repairs = int(cyc.config.get("budgets.schema_repairs", 1))
         for attempt in range(repairs + 1):
+            result = _coerce_analyst_drift(role, result)
             try:
                 dropped = validate_agent_output(role, result, context,
-                                                strict_evidence=attempt < repairs)
+                                                strict_evidence=False)
             except SchemaError as exc:
                 if attempt >= repairs:
                     raise AgentError(str(exc)) from exc
@@ -685,6 +700,7 @@ class Orchestrator:
         if (not cyc.config.get("market.allow_extended_hours", False)
                 and not self._calendar.is_regular_session(self._now())):
             return "outside regular session"
+        self._portfolio.ensure_fresh()  # agent calls outlived the snapshot window
         if not self._portfolio.entries_allowed():
             return "entries blocked: gateway down or stale state"
         stale = float(cyc.config.get("state.state_stale_seconds", 60))

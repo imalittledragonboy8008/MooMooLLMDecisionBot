@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from dataclasses import replace
 from datetime import timedelta, timezone
 from types import SimpleNamespace
 
@@ -391,6 +392,44 @@ def test_feed_interpretation_is_bounded_per_tick(env):
     assert rt.poll_feeds()["deferred"] == 2  # still pending, drained by later ticks
 
 
+def test_feed_backlog_interpreted_newest_first(env):
+    old = replace(news_item(env.clock, title="NVDA old coverage"),
+                  effective_at=env.clock() - timedelta(days=2))
+    fresh = news_item(env.clock, title="NVDA raises full-year guidance")
+    rt = make_runtime(env, connectors={"news": StubFeed([old, fresh])})
+    rt.start()
+    assert rt.poll_feeds()["processed"] == 2
+    interps = list(reversed(env.store.query(type="interpretation", limit=10)))
+    first_source = next(l["id"] for l in interps[0].links if l["rel"] == "source")
+    assert env.store.get(first_source).payload["title"] == "NVDA raises full-year guidance"
+
+
+def test_feed_candidate_window_keeps_the_freshest_items(env):
+    # RSS feeds arrive newest-first; with 5 fresh items and a 3-item window a
+    # recorded_at window would keep the three OLDEST appended items.
+    items = [replace(news_item(env.clock, title=f"NVDA item {i}"),
+                     effective_at=env.clock() - timedelta(hours=i))
+             for i in range(5)]
+    rt = make_runtime(env, config=config_with(universe__tickers=TICKERS,
+                                              runtime__feed_scan_limit=3),
+                      connectors={"news": StubFeed(items)})
+    rt.start()
+    assert rt.poll_feeds()["processed"] == 3
+    interps = list(reversed(env.store.query(type="interpretation", limit=10)))
+    sources = [next(l["id"] for l in r.links if l["rel"] == "source") for r in interps]
+    titles = {env.store.get(s).payload["title"] for s in sources}
+    assert titles == {"NVDA item 0", "NVDA item 1", "NVDA item 2"}
+
+
+def test_agent_waits_keep_the_quote_snapshot_fresh(env):
+    rt = env.runtime
+    rt.start()
+    env.clock.advance(seconds=120)  # a long agent wait: the tick's refresh ages out
+    assert rt.portfolio.is_fresh() is False
+    rt.client.dispatch("analyst", "analyze", {}, timeout=5)
+    assert rt.portfolio.is_fresh() is True
+
+
 # -- market data ----------------------------------------------------------------
 
 
@@ -440,6 +479,17 @@ def test_entry_gate_refuses_an_unconfirmed_rank(env):
     transition = env.store.query(type="decision_transition", subject=decisions[0].id, limit=20)[0]
     assert "consecutive" in transition.payload["reason"]
     assert env.fake.submit_count == 0
+
+
+def test_cycle_budget_stops_after_the_first_cycle(env):
+    cfg = config_with(universe__tickers=TICKERS, runtime__cycles_budget_seconds=0)
+    rt = make_runtime(env, config=cfg)
+    rt.start()
+    for ticker in ("NVDA", "AMD"):
+        rt.triggers.request_cycle(ticker, {"kind": "interpretation"})
+    ran = rt.run_cycles()
+    assert len(ran) == 1  # the budget is spent: quotes refresh, the next tick resumes
+    assert len(rt.triggers._queued) == 1
 
 
 def test_pause_blocks_entries_but_never_a_risk_exit(env):

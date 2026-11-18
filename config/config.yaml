@@ -235,6 +235,9 @@ feeds:
   x: false                            # optional; missing social data never blocks anything
   reddit: false
   poll_interval_seconds: 60
+  max_item_age_seconds: 604800        # drop items older than 7 days at ingest: Google News
+                                      # RSS serves years-old evergreen quote pages, and they
+                                      # starved fresh items in the interpretation backlog
   sec_forms: [8-K, 10-K, 10-Q]
   news_urls: ["https://news.google.com/rss/search?q={ticker}%20stock&hl=en-US&gl=US&ceid=US:en"]
   earnings_urls: []                   # optional primary-source earnings RSS/Atom
@@ -451,6 +454,7 @@ store:
 runtime:
   tick_seconds: 15
   max_cycles_per_tick: 8      # a tick stays bounded even if the queue refills
+  cycles_budget_seconds: 240  # wall-time cap for cycles per tick; keeps quote refreshes and bar closes flowing
   feed_scan_limit: 200        # newest feed items examined per poll for unprocessed ones
   feed_interpret_seconds: 120 # per-tick LLM budget; a backlog drains over later ticks
 

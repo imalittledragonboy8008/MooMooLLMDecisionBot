@@ -107,6 +107,13 @@ class PortfolioState:
         """§5.1: a stale snapshot or a down gateway blocks new entries."""
         return self.connected and self.is_fresh()
 
+    def ensure_fresh(self) -> PortfolioSnapshot | None:
+        """Refresh when the cached snapshot has aged out: a decision taken after
+        minutes of agent calls must not fail on the bot's own latency (§5.1)."""
+        if not self.is_fresh():
+            self.refresh()
+        return self._snapshot
+
     def quote_age_seconds(self, ticker: str) -> float | None:
         if self._snapshot is None or ticker not in self._snapshot.quotes:
             return None
