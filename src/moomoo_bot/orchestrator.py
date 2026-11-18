@@ -326,9 +326,12 @@ class Orchestrator:
 
     def _critic_loop(self, cyc: _Cycle, raw: Any, context: dict,
                      gov: dict) -> Any:
-        """Exactly one critic pass + one revision (§7). _STOP means the cycle
-        must stop here (decision terminal or revision failed) — never promote
-        an un-revised proposal out of `criticized`."""
+        """At most one critic pass + one revision (§7). The revision is a full
+        extra context call, so it is dispatched only when the findings warrant
+        it; a below-threshold critique leaves the proposal `proposed` and
+        validation proceeds. _STOP means the cycle must stop here (decision
+        terminal or revision failed) — never promote an un-revised proposal out
+        of `criticized`."""
         if not isinstance(raw, dict):
             return raw  # invalid shape: validation/repair owns the one repair (§8.1)
         if not self._critic_applies(raw, cyc.config, gov):
@@ -347,6 +350,17 @@ class Orchestrator:
         if not isinstance(findings, dict):
             log.warning("critic returned %s, not an object — skipping critic (§8.1)",
                         type(findings).__name__)
+            return raw
+        # the decision must stay `proposed` when no revision is warranted:
+        # `criticized` only transitions to `revised` or `abandoned`
+        if not self._revision_warranted(findings, cyc.config):
+            log.info("critic: severity %s below revision threshold and no contradictory "
+                     "evidence — proposal proceeds without revision", findings.get("severity"))
+            self._record_agent(cyc, "orchestrator", "critic_gate",
+                               {"revision_warranted": False,
+                                "severity": findings.get("severity"),
+                                "recommend_revision": findings.get("recommend_revision")},
+                               0, None, 0, kind="critic_gate")
             return raw
         if not self._transition(cyc, "criticized", actor="critic",
                                 reason=str(findings.get("summary", "critic findings"))):
@@ -622,6 +636,18 @@ class Orchestrator:
             if why:
                 return f"entry gate: {why}"
         return None
+
+    def _revision_warranted(self, findings: dict, config: ConfigSnapshot) -> bool:
+        """§7: revision costs a full-context call, so it runs only for a named
+        material defect. The critique is still persisted by _dispatch (§12);
+        an invalid severity threshold fails closed (no revision)."""
+        if findings.get("recommend_revision") is True:
+            return True
+        if findings.get("contradictory_evidence"):
+            return True
+        threshold = self._num(config.get("agents.critic.revise_min_severity", 0.6))
+        severity = self._num(findings.get("severity"))
+        return severity is not None and threshold is not None and severity >= threshold
 
     def _invalidate_contradicted(self, cycle: CycleInput) -> None:
         ticker = cycle.ticker

@@ -12,6 +12,14 @@ Return only JSON:
 {"summary":"No supported contradiction identified.","failure_modes":[],"contradictory_evidence":[],"missing_assumptions":[],"evidence_gaps":[],"missing_evidence_queries":[],"severity":0.0,"recommend_revision":false,"evidence_ids":[]}
 ```
 
+Severity and revision:
+- `0.0` — no supported defect.
+- `0.3` — weak support; plausible but not directly cited. Not enough to revise.
+- `0.6` — material defect; a key claim is unsupported/contradicted, or the target weight conflicts with the thesis.
+- `0.9–1.0` — should not proceed as written.
+- `recommend_revision: true` only when severity >= 0.6 OR `contradictory_evidence` is non-empty. Never true for style, brevity, or optional improvements.
+- The application dispatches a revision only when `recommend_revision` is true, `contradictory_evidence` is non-empty, or severity reaches its configured bar; otherwise the proposal is validated as written.
+
 Rules:
 - Challenge exposure-changing claims: unsupported assumptions, contradictory evidence, stale data, citation gaps, concentration, and mismatch between thesis and target weight.
 - Match `contracts/critic_findings.schema.json`. Each `contradictory_evidence` entry is an object with a nonempty `description` and supplied `evidence_ids`, never a bare string.

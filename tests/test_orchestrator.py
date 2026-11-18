@@ -50,7 +50,8 @@ def make_config(**over):
                     "per_cycle_token_budget": 150000, "governor_demote_fraction": 0.8,
                     "agent_retries": 2, "schema_repairs": 1, "critic_revisions": 1,
                     "agent_timeout_seconds": 180},
-        "agents": {"technical_view": {"enabled": False}, "critic": {"scope": "exposure_changing"}},
+        "agents": {"technical_view": {"enabled": False},
+                   "critic": {"scope": "exposure_changing", "revise_min_severity": 0.6}},
         "reviews": {"schedule_et": ["08:00", "12:30", "15:30"]},
         "execution": {"decision_ttl_seconds": 1800, "overnight_ttl_grace_seconds": 300,
                       "max_adverse_move_pct": 0.015, "order_timeout_seconds": 300,
@@ -82,7 +83,7 @@ class CycleTransport:
         self.critic = critic if critic is not None else {
             "summary": "check demand", "failure_modes": [], "contradictory_evidence": [],
             "missing_assumptions": [], "evidence_gaps": [], "missing_evidence_queries": [],
-            "severity": 0.0, "recommend_revision": False, "evidence_ids": []}
+            "severity": 0.7, "recommend_revision": True, "evidence_ids": []}
         self.fail_role = fail_role
         self.fail_task = fail_task
         self.repair = repair
@@ -387,6 +388,60 @@ def test_critic_non_dict_skipped(env):
     states = [t.payload["to_state"] for t in e["store"].query(
         type="decision_transition", subject=did, limit=100)]
     assert "criticized" not in states
+
+
+def critic_findings(*, severity=0.0, recommend_revision=False, contradictory_evidence=None,
+                    summary="ok"):
+    return {"summary": summary, "failure_modes": [],
+            "contradictory_evidence": contradictory_evidence or [],
+            "missing_assumptions": [], "evidence_gaps": [], "missing_evidence_queries": [],
+            "severity": severity, "recommend_revision": recommend_revision, "evidence_ids": []}
+
+
+def test_critic_below_threshold_skips_revision(env):
+    e = env
+    e["transport"].critic = critic_findings(severity=0.3, summary="minor wording")
+    e["orch"].run(e["cycle"])
+    did = e["store"].query(type="decision", limit=1)[0].id
+    assert current_state(e["store"], did) == "approved"  # proposal validated as written
+    states = [t.payload["to_state"] for t in e["store"].query(
+        type="decision_transition", subject=did, limit=100)]
+    assert "criticized" not in states and "revised" not in states
+    assert ("critic", "critique") in e["transport"].calls
+    assert ("research_decision", "revise") not in e["transport"].calls
+    records = [r.payload for r in e["store"].query(type="extraction", limit=200)]
+    # the critique is still auditable even though no revision ran (§12)
+    assert any(p.get("task") == "critique" for p in records)
+    gate = [p for p in records if p.get("kind") == "critic_gate"]
+    assert gate and gate[0]["output"]["revision_warranted"] is False
+
+
+@pytest.mark.parametrize("min_severity,warranted", [(0.6, True), (0.8, False)])
+def test_revision_threshold_comes_from_config(env, min_severity, warranted):
+    e = env
+    e["orch"] = Orchestrator(
+        e["store"], make_config(**{"agents.critic.revise_min_severity": min_severity}),
+        e["client"], e["portfolio"], e["validator"], e["engine"], MarketCalendar(),
+        trigger_engine=e["triggers"], now=e["clock"], alert=e["alerts"].append)
+    e["transport"].critic = critic_findings(severity=0.7)  # flagged by neither boolean path
+    e["orch"].run(e["cycle"])
+    revised = ("research_decision", "revise") in e["transport"].calls
+    assert revised is warranted
+
+
+@pytest.mark.parametrize("critic", [
+    {"recommend_revision": True},  # critic's own contract flag
+    {"contradictory_evidence": [{"description": "guidance lowered", "evidence_ids": []}]},
+])
+def test_revision_forced_by_critic_contract(env, critic):
+    e = env
+    e["transport"].critic = critic_findings(**critic)
+    e["orch"].run(e["cycle"])
+    did = e["store"].query(type="decision", limit=1)[0].id
+    states = [t.payload["to_state"] for t in e["store"].query(
+        type="decision_transition", subject=did, limit=100)]
+    assert "criticized" in states and "revised" in states
+    assert ("research_decision", "revise") in e["transport"].calls
 
 
 def test_run_clears_running_cycle(env):

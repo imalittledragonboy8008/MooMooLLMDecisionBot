@@ -72,8 +72,8 @@ broker:
   reconnect_backoff_seconds: [1, 2, 5, 10, 30, 60]
   rate_limits:                        # conservative until S1 gate 8 verifies real limits
     order_calls_per_30s: 10
-    quote_calls_per_30s: 30
-    kline_calls_per_30s: 30           # bar sweeps budget separately from quotes
+    quote_calls_per_30s: 30           # ALL market-data reads share this quota (quotes, klines,
+                                      # order books, snapshots); live -11 burst confirmed joint
     subscribe_max_tickers: 100
 
 state:
@@ -426,10 +426,13 @@ agents:                               # IDs/versions are public metadata; creden
   news_macro_analyst: {agent_id: agent_00vsldx1cwqv4zbym35o, agent_version: 2, model: efficient, prompt_version: v1}
   fundamental_analyst: {agent_id: agent_00vsldx9tjklcohzy3zp, agent_version: 2, model: efficient, prompt_version: v1}
   technical_view: {enabled: false, agent_id: agent_00vsldy3ftypt232nu5i, agent_version: 3, model: efficient, prompt_version: v1}
-  portfolio_manager: {agent_id: agent_00vsldxgorfnkjk74txt, agent_version: 2, model: efficient, prompt_version: v1}
+  portfolio_manager: {agent_id: agent_00vsldxgorfnkjk74txt, agent_version: 3, model: efficient, prompt_version: v1}
   research_decision: {agent_id: agent_00vsldxoxx9moj8ofwnj, agent_version: 2, model: efficient, prompt_version: v1}
-  critic: {scope: exposure_changing, agent_id: agent_00vsldxwn4vlsuufza8t, agent_version: 2, model: efficient, prompt_version: v1}
-  interpretation: {agent_id: agent_00vsldwt8qpkw452s36i, agent_version: 3, model: efficient, prompt_version: v1}
+  # revise_min_severity: run the one revision only when the critic's severity
+  # reaches this bar, it recommends revision, or it names contradictory evidence.
+  critic: {scope: exposure_changing, agent_id: agent_00vsldxwn4vlsuufza8t, agent_version: 2,
+           model: efficient, prompt_version: v1, revise_min_severity: 0.6}
+  interpretation: {agent_id: agent_00vsldwt8qpkw452s36i, agent_version: 4, model: efficient, prompt_version: v1}
 
 store:
   path: data/evidence.sqlite3
