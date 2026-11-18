@@ -5,10 +5,12 @@ time. The loop body is a synchronous `tick()` so the whole integration is
 testable without asyncio, and the bar-replay harness drives the SAME steps over
 recorded bars: there is no second scoring/risk path that could drift.
 
-Order inside a tick is deliberate: state → news → bar close (rank → propose) →
-scheduled checks → risk exits → cycles → execution → liveness. Risk exits are
-evaluated before any cycle runs and are never gated by the entry pipeline, the
-event budget or operator pause (§9.4).
+Order inside a tick is deliberate: state → bar close (rank → propose) → news →
+scheduled checks → risk exits → cycles → execution → liveness. Bar writes run
+before feed polling: feed interpretation spends minutes waiting on LLM agents,
+and a bar close stuck behind it overwrote the tick's fresh clock with a stale
+one and burst the broker quota. Risk exits are evaluated before any cycle runs
+and are never gated by the entry pipeline, the event budget or operator pause (§9.4).
 
 Bar closes are DETECTED, not timed: `bar_boundary` floors the clock onto the
 session's bar grid and a boundary is processed once. A slow tick, a restart or a
@@ -23,6 +25,7 @@ import contextlib
 import json
 import logging
 import os
+import time
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -31,6 +34,7 @@ from typing import Any
 from .bars import BarRecorder
 from .baskets import BasketManager, resolve_baskets_path
 from .broker import BrokerError, BrokerSession, build_transport
+from .broker.rate_limit import rate_limiter_from_config
 from .broker.types import ScreenRow
 from .calendar import MarketCalendar
 from .clock import now_utc, to_et, to_utc_iso
@@ -369,8 +373,16 @@ class Runtime:
         limit = int(self.config.get("runtime.feed_scan_limit", 200))
         pending = [rec for rec in reversed(self.store.query(type="feed_item", limit=limit))
                    if self.store.latest("extraction", subject=rec.id) is None]
+        # A backlog of old news can otherwise hold one synced tick for many
+        # minutes (LLM calls), delaying risk exits and every later broker write.
+        budget = float(self.config.get("runtime.feed_interpret_seconds", 120))
+        deadline = time.monotonic() + budget
         interpreted = 0
+        processed = 0
         for rec in pending:
+            if time.monotonic() >= deadline:
+                break
+            processed += 1
             self.triggers.on_feed_item(rec)
             self.laya.process(self.store, rec)
             iid = self.worker.interpret_item(rec)
@@ -380,7 +392,11 @@ class Runtime:
             if interp is not None:
                 self.triggers.on_interpretation(interp)
                 interpreted += 1
-        return {"appended": appended, "processed": len(pending), "interpreted": interpreted}
+        deferred = len(pending) - processed
+        if deferred:
+            log.info("feed interpretation deferred %d item(s) to the next tick", deferred)
+        return {"appended": appended, "processed": processed,
+                "interpreted": interpreted, "deferred": deferred}
 
     def spreads(self) -> dict[str, float | None]:
         """Top-of-book spread per name. An unavailable book is None (unknown),
@@ -400,6 +416,7 @@ class Runtime:
         now = now or self._now()
         snapshot = self.portfolio.snapshot()
         written = self.recorder.sweep(self.tickers, now=now)
+        backfill = self.recorder.retry_backfill(now=now)
         correlation = self.correlation.refresh(self.tickers, now=now)
         rows = self.leaderboard.refresh(now=now, snapshot=snapshot, spreads=self.spreads(),
                                         clusters=correlation.clusters)
@@ -408,6 +425,7 @@ class Runtime:
         out: dict[str, Any] = {
             "bar_end": to_utc_iso(boundary) if boundary else None,
             "new_bars": {t: len(b) for t, b in written.items()},
+            "backfill": backfill,
             "rows": len(rows),
             "eligible": sum(1 for r in rows if r.eligible),
             "entry_ready": [r.ticker for r in rows if r.entry_ready],
@@ -529,14 +547,17 @@ class Runtime:
         if self._gap_day != day and self.calendar.is_regular_session(now):
             self._gap_day = day
             self.triggers.check_gaps(self.tickers)
-        if self._feed_due(now):
-            report["feeds"] = self.poll_feeds(now=now)
-        self.triggers.poll()
+        # Bar writes first: feed interpretation blocks on LLM agents for minutes,
+        # and a bar close behind it used to stamp bars with the tick-start clock.
         boundary = bar_boundary(now, self.calendar, self.recorder.period_minutes)
         if boundary is not None and (self._last_bar is None or boundary > self._last_bar):
             report["bar_close"] = self.bar_close(now=now)
             self._last_bar = boundary
+        if self._feed_due(now):
+            report["feeds"] = self.poll_feeds(now=now)
+        self.triggers.poll()
         report["reviews"] = self.orchestrator.scheduled_reviews_due()
+        report["horizon_reviews"] = self.orchestrator.horizon_reviews_due()
         report["risk"] = self.risk.evaluate()
         report["cycles"] = self.run_cycles()
         report["orders"] = self.execution.drain()
@@ -580,6 +601,7 @@ def build_live(*, config_path: str | Path = DEFAULT_CONFIG_PATH,
     secrets = Secrets(secrets_path)
     session = BrokerSession(
         build_transport(cfg, secrets),
+        rate_limiter=rate_limiter_from_config(cfg),
         backoff_seconds=cfg.get("broker.reconnect_backoff_seconds"))
     notifier = None
     telegram = None

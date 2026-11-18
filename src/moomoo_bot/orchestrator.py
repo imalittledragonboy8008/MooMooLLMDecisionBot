@@ -15,7 +15,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from .baskets import BasketManager, BasketSnapshot
@@ -114,6 +114,21 @@ class ContextBuilder:
         }
 
 
+def horizon_review_deadline(horizon: str, now: datetime,
+                            config: ConfigSnapshot) -> datetime | None:
+    """Map the agent's free-text horizon onto a re-check deadline. Unparseable
+    text falls into the day bucket so no position escapes the check."""
+    text = (horizon or "").strip().lower()
+    if not text:
+        return None
+    if text in ("h", "hr", "hrs") or any(
+            k in text for k in ("hour", "intraday", "session", "cycle")):
+        return now + timedelta(hours=float(config.get("reviews.horizon_review.hours", 4)))
+    if text in ("w", "wk", "wks") or "week" in text or "month" in text:
+        return now + timedelta(days=float(config.get("reviews.horizon_review.weeks", 14)))
+    return now + timedelta(days=float(config.get("reviews.horizon_review.days", 3)))
+
+
 class ThesisLog:
     """§11: append-only active/invalidated/superseded lifecycle. Invalidation
     records which condition fired + against which evidence; an invalidated
@@ -131,13 +146,17 @@ class ThesisLog:
             return rec
         return None
 
-    def record(self, payload: dict[str, Any], decision_id: str) -> str:
+    def record(self, payload: dict[str, Any], decision_id: str,
+               config: ConfigSnapshot) -> str:
         ticker = payload["ticker"]
         prior = self.active(ticker)
+        deadline = horizon_review_deadline(payload.get("horizon", ""), self._now(), config)
         thesis = Thesis(
             ticker=ticker, thesis_text=payload["thesis"], assumptions=[],
             supporting_evidence_ids=list(payload.get("thesis_evidence_ids", [])),
             invalidation_conditions=[payload["invalidation"]], status="active",
+            horizon=payload.get("horizon", ""),
+            review_by=to_utc_iso(deadline) if deadline else None,
         )
         return self._store.append(
             "thesis", thesis.to_payload(), producer="orchestrator", subject=ticker,
@@ -156,6 +175,8 @@ class ThesisLog:
             invalidation_conditions=list(prior.payload.get("invalidation_conditions", [])),
             status="invalidated", invalidated_by=condition,
             invalidation_evidence_ids=evidence_ids,
+            horizon=prior.payload.get("horizon", ""),
+            review_by=prior.payload.get("review_by"),
         )
         tid = self._store.append(
             "thesis", thesis.to_payload(), producer="orchestrator", subject=ticker,
@@ -416,6 +437,9 @@ class Orchestrator:
             return
         action = payload.get("action")
         if action in ("hold", "no-action"):
+            if action == "hold" and self._current_weight(cyc.ticker) > 0:
+                # an explicit hold renews the thesis with a fresh horizon
+                self._thesis.record(payload, cyc.decision_id, cyc.config)
             self._transition(cyc, "abandoned", actor="orchestrator",
                              reason=f"{action}: no exposure change")
             return
@@ -434,7 +458,7 @@ class Orchestrator:
         if not self._transition(cyc, "approved", actor="orchestrator",
                                 reason="approved for execution"):
             return
-        self._thesis.record(payload, cyc.decision_id)
+        self._thesis.record(payload, cyc.decision_id, cyc.config)
         # §13: risk-reducing exits must not be blocked by an entries pause
         priority = "entry" if action == "buy" else "risk"
         self._execution.queue_decision(cyc.decision_id, priority=priority)
@@ -525,7 +549,9 @@ class Orchestrator:
         error: str | None = None
         try:
             result = self._client.dispatch(role, task, context, timeout=cyc.timeout)
-            if task in ("analyze", "critique"):
+            if task == "analyze":
+                result = self._validated_analyst(cyc, role, result, context)
+            elif task == "critique":
                 try:
                     validate_agent_output(role, result, context)
                 except SchemaError as exc:
@@ -544,6 +570,35 @@ class Orchestrator:
             self._record_agent(cyc, role, task, result, used, error,
                                int((time.monotonic() - started) * 1000))
         return result
+
+    def _validated_analyst(self, cyc: _Cycle, role: str, result: Any,
+                           context: dict) -> Any:
+        """One repair attempt for a contract miss, then accept an otherwise
+        valid report with unknown citations stripped (audited, never silent).
+        A live soak lost 6 of 40 analyst outputs to exactly these drifts."""
+        repairs = int(cyc.config.get("budgets.schema_repairs", 1))
+        for attempt in range(repairs + 1):
+            try:
+                dropped = validate_agent_output(role, result, context,
+                                                strict_evidence=attempt < repairs)
+            except SchemaError as exc:
+                if attempt >= repairs:
+                    raise AgentError(str(exc)) from exc
+                log.warning("analyst %s output rejected (%s) — one repair", role, exc)
+                self._record_agent(cyc, role, "analyze", result, 0, str(exc), 0,
+                                   kind="agent_output_invalid")
+                result = self._client.dispatch(
+                    role, "repair",
+                    {**context, "invalid_output": result, "validation_error": str(exc)},
+                    timeout=cyc.timeout)
+                continue
+            if dropped:
+                log.warning("analyst %s cited unknown evidence %s — dropped", role, dropped)
+                self._record_agent(cyc, role, "analyze",
+                                   {"dropped_evidence_ids": dropped}, 0, None, 0,
+                                   kind="evidence_ids_dropped")
+            return result
+        raise AgentError(f"{role}: invalid output")
 
     def _record_agent(self, cyc: _Cycle, role: str, task: str, output: Any, tokens: int,
                       error: str | None, latency_ms: int, *, kind: str = "agent_output") -> None:
@@ -601,10 +656,15 @@ class Orchestrator:
     def _cooldown_reason(self, cycle: CycleInput, now: datetime, cooldown: float,
                          safety_critical: bool) -> str | None:
         """Skip repeat research for a ticker unless a trigger is safety-critical,
-        risk-reducing, or carries evidence not seen by the last research run."""
+        risk-reducing, a horizon review, an entry, or carries evidence not seen
+        by the last research run."""
         if cooldown <= 0 or safety_critical:
             return None
-        if any(t.get("kind") in RISK_REDUCING_KINDS for t in cycle.triggers):
+        # an entry is the action point of the bar-close pipeline: its own
+        # 2-per-bar cap bounds the cost, and a delay can miss the move
+        if any(t.get("kind") in RISK_REDUCING_KINDS
+               or t.get("kind") in ("horizon_review", "leaderboard_entry")
+               for t in cycle.triggers):
             return None
         last = self._research_seen.get(cycle.ticker)
         if last is None:
@@ -724,6 +784,39 @@ class Orchestrator:
                             ticker, {"kind": "scheduled_review", "schedule_et": resolved["et"],
                                      "resolved_utc": resolved["utc"]})
                 due.append({"schedule_et": resolved["et"], "resolved_utc": resolved["utc"]})
+        return due
+
+    def horizon_reviews_due(self) -> list[dict[str, Any]]:
+        """One review per thesis once its stated horizon has run out: the agent
+        must either exit/reduce or renew the thesis with a hold and a new
+        horizon — the deadline is never extended silently."""
+        now = self._now()
+        if not self._calendar.is_trading_day(to_et(now).date()):
+            return []
+        fired = {r.payload.get("thesis_id") for r in self._store.query(
+            type="thesis_update", limit=10000)
+            if r.payload.get("flag") == "horizon_review_requested"}
+        due: list[dict[str, Any]] = []
+        for ticker in self._held_tickers():
+            thesis = self._thesis.active(ticker)
+            if thesis is None or thesis.id in fired:
+                continue
+            review_by = thesis.payload.get("review_by")
+            if not review_by or parse_utc(review_by) > now:
+                continue
+            self._store.append(
+                "thesis_update",
+                {"thesis_id": thesis.id, "ticker": ticker,
+                 "flag": "horizon_review_requested",
+                 "horizon": thesis.payload.get("horizon"), "review_by": review_by},
+                producer="orchestrator", subject=ticker, recorded_at=now)
+            if self._triggers is not None:
+                self._triggers.request_cycle(
+                    ticker, {"kind": "horizon_review", "thesis_id": thesis.id,
+                             "horizon": thesis.payload.get("horizon"),
+                             "review_by": review_by})
+            due.append({"ticker": ticker, "thesis_id": thesis.id,
+                        "horizon": thesis.payload.get("horizon"), "review_by": review_by})
         return due
 
     def _notify(self, message: str) -> None:

@@ -214,6 +214,36 @@ def test_sweep_survives_a_kline_outage():
     assert rec.sweep(["NVDA"], now=NOW) == {"NVDA": []}
 
 
+def test_failed_ticker_is_first_in_the_next_sweep():
+    rec, _, fake = recorder()
+    fake.set_bars("NVDA", session_bars("NVDA", DAY))
+    seen = []
+    original = fake.get_cur_bars
+
+    def spy(ticker, *a, **kw):
+        seen.append(ticker)
+        return original(ticker, *a, **kw)
+
+    fake.get_cur_bars = spy
+    rec.sweep(["NVDA", "MU"], now=NOW)  # MU has no history: fails
+    assert seen == ["NVDA", "MU"]
+    seen.clear()
+    fake.set_bars("MU", session_bars("MU", DAY))
+    out = rec.sweep(["NVDA", "MU"], now=NOW)
+    assert seen == ["MU", "NVDA"]  # the quota-starved tail leads the retry
+    assert out["MU"]
+
+
+def test_failed_backfill_is_retried_without_a_restart():
+    rec, _, fake = recorder()
+    fake.set_bars("NVDA", session_bars("NVDA", DAY))
+    fake.kline_fails = True
+    assert rec.backfill(["NVDA"], end=DAY.date(), now=NOW) == {"NVDA": 0}
+    fake.kline_fails = False
+    assert rec.retry_backfill(now=NOW)["NVDA"] > 0
+    assert rec.retry_backfill(now=NOW) == {}  # recovered names leave the queue
+
+
 def test_backfill_records_history_and_counts():
     rec, st, fake = recorder()
     bars = session_bars("NVDA", DAY) + session_bars("NVDA", DAY - timedelta(days=3))
@@ -398,7 +428,7 @@ def test_fake_book_is_synthetic_but_usable():
 
 # -- session rate-limit budgeting ---------------------------------------------------
 
-def test_kline_calls_use_their_own_rate_budget():
+def test_market_data_kinds_share_one_broker_quota():
     from moomoo_bot.broker.rate_limit import RateLimiter, rate_limiter_from_config
 
     class SpyLimiter:
@@ -418,13 +448,83 @@ def test_kline_calls_use_their_own_rate_budget():
     session.get_order_book("NVDA")
     assert spy.kinds == ["kline", "kline", "quote", "quote"]
 
-    limiter = RateLimiter({"kline": (1, 30.0)})
+    # The live -11 burst proved klines and quotes share one server quota.
+    limiter = RateLimiter({"quote": (1, 30.0)}, sleep=lambda _: None)
     limiter.acquire("kline")
-    with pytest.raises(TimeoutError, match="kline"):
-        limiter.acquire("kline", timeout=0.01)
+    with pytest.raises(TimeoutError, match="quote"):
+        limiter.acquire("quote", timeout=0.01)
     built = rate_limiter_from_config(config_with(
-        broker__rate_limits__kline_calls_per_30s=7))
-    assert built._limits["kline"] == (7, 30.0)
+        broker__rate_limits__quote_calls_per_30s=7))
+    assert built._limits["quote"] == (7, 30.0)
+    assert "kline" not in built._limits
+
+
+def test_rate_limited_read_is_retried_and_shrinks_the_budget():
+    from moomoo_bot.broker.rate_limit import RateLimiter
+    from moomoo_bot.broker.types import RateLimitError
+
+    fake = fake_session()[1]
+
+    class Throttled(type(fake)):
+        calls = 0
+
+        def get_quote(self, ticker):
+            Throttled.calls += 1
+            if Throttled.calls == 1:
+                raise RateLimitError("quote_stock_quote: ret_code=-11")
+            return super().get_quote(ticker)
+
+    broker = Throttled(prices={"NVDA": 100.0})
+    limiter = RateLimiter({"quote": (30, 30.0)}, sleep=lambda _: None)
+    session = BrokerSession(broker, rate_limiter=limiter, sleep=lambda _: None)
+    session.connect()
+    assert session.get_quote("NVDA").ticker == "NVDA"
+    assert Throttled.calls == 2
+    assert limiter._penalty["quote"] == 0.5
+
+
+def test_penalty_recovers_after_a_quiet_period():
+    from moomoo_bot.broker.rate_limit import RateLimiter
+
+    limiter = RateLimiter({"quote": (30, 30.0)})
+    limiter.penalize("quote")
+    assert limiter._allowance("quote")[0] == 15
+    limiter._penalty_at["quote"] -= 120  # two quiet minutes: 0.5 * 1.1^2
+    assert limiter._allowance("quote")[0] == 18
+    limiter._penalty_at["quote"] -= 600  # ten more quiet minutes
+    assert limiter._allowance("quote")[0] == 30
+
+
+def test_rate_limited_order_is_never_retried():
+    from moomoo_bot.broker.rate_limit import RateLimiter
+    from moomoo_bot.broker.types import OrderRequest, RateLimitError
+
+    fake = fake_session()[1]
+    calls = []
+
+    def refuse(req):
+        calls.append(req)
+        raise RateLimitError("place_order: ret_code=-11")
+
+    fake.submit_order = refuse
+    session, _ = fake_session(fake, rate_limiter=RateLimiter(
+        {"order": (10, 30.0)}, sleep=lambda _: None))
+    req = OrderRequest(ticker="NVDA", side="buy", quantity=1,
+                       order_type="market", client_order_id="c1")
+    with pytest.raises(RateLimitError):
+        session.submit_order(req)
+    assert len(calls) == 1  # an accepted-but-unacknowledged order must not double
+
+
+def test_ret_code_minus_11_is_a_rate_limit_error():
+    from moomoo_bot.broker.types import RateLimitError
+
+    mcp = StubMCP({"quote_stock_quote": {"ret_code": -11, "ret_msg": "quota exceeded"}})
+    with pytest.raises(RateLimitError):
+        MoomooMCPClient(mcp).get_quote("NVDA")
+    mcp = StubMCP({"quote_stock_quote": {"ret_code": -5, "ret_msg": "backend"}})
+    with pytest.raises(BrokerError):
+        MoomooMCPClient(mcp).get_quote("NVDA")
 
 
 def test_kline_read_fails_closed_while_disconnected():

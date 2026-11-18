@@ -305,6 +305,8 @@ def test_tick_order_runs_risk_before_cycles_and_orders(env):
     rt.tick()
     assert seen.index("risk") < seen.index("orders")
     assert seen.index("bar_close") < seen.index("run_cycles")
+    # feed interpretation blocks on LLM agents; bar writes must not queue behind it
+    assert seen.index("bar_close") < seen.index("poll_feeds")
 
 
 def test_daily_features_written_only_at_the_closing_bar(env):
@@ -348,7 +350,7 @@ def test_feed_item_processed_once_and_not_again_after_restart(env):
     rt = make_runtime(env, connectors={"news": feed})
     rt.start()
     first = rt.poll_feeds()
-    assert first == {"appended": 1, "processed": 1, "interpreted": 1}
+    assert first == {"appended": 1, "processed": 1, "interpreted": 1, "deferred": 0}
     item = env.store.query(type="feed_item", limit=10)[0]
     assert env.store.latest("extraction", subject=item.id) is not None
     assert env.store.latest("interpretation", subject=item.id) is not None
@@ -357,7 +359,8 @@ def test_feed_item_processed_once_and_not_again_after_restart(env):
     restarted = make_runtime(env, connectors={"news": feed})
     restarted.start()
     env.clock.advance(minutes=5)
-    assert restarted.poll_feeds() == {"appended": 0, "processed": 0, "interpreted": 0}
+    assert restarted.poll_feeds() == {"appended": 0, "processed": 0, "interpreted": 0,
+                                      "deferred": 0}
     assert len(env.store.query(type="extraction", subject=item.id, limit=100)) == 1
 
 
@@ -373,6 +376,19 @@ def test_feed_poll_cadence_is_config_driven(env):
     env.clock.advance(seconds=31)
     rt.tick()
     assert feed.fetches == 2
+
+
+def test_feed_interpretation_is_bounded_per_tick(env):
+    feed = StubFeed([news_item(env.clock),
+                     news_item(env.clock, title="NVDA raises full-year guidance")])
+    rt = make_runtime(env, config=config_with(universe__tickers=TICKERS,
+                                              runtime__feed_interpret_seconds=0),
+                      connectors={"news": feed})
+    rt.start()
+    report = rt.poll_feeds()
+    assert report["appended"] == 2
+    assert report["processed"] == 0 and report["deferred"] == 2
+    assert rt.poll_feeds()["deferred"] == 2  # still pending, drained by later ticks
 
 
 # -- market data ----------------------------------------------------------------
@@ -735,3 +751,32 @@ def test_discovery_keeps_the_universe_when_the_screen_is_too_thin(env):
     assert "error" in out
     assert env.baskets.current().baskets == before
     assert any("discovery failed" in a for a in env.alerts)
+
+
+def test_build_live_wires_the_configured_rate_limits(tmp_path, monkeypatch):
+    import moomoo_bot.runtime as runtime_mod
+
+    captured = {}
+
+    class RecordingSession:
+        def __init__(self, transport, *, rate_limiter, backoff_seconds=None):
+            captured["limiter"] = rate_limiter
+            captured["backoff"] = backoff_seconds
+
+    class NoSecrets:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get(self, key, default=None):
+            return default
+
+    monkeypatch.setattr(runtime_mod, "BrokerSession", RecordingSession)
+    monkeypatch.setattr(runtime_mod, "build_transport", lambda cfg, secrets: None)
+    monkeypatch.setattr(runtime_mod, "Secrets", NoSecrets)
+
+    runtime_mod.build_live(store_path=tmp_path / "live.sqlite3")
+    cfg = ConfigManager().current()
+    limiter = captured["limiter"]
+    assert limiter._limits["quote"][0] == int(cfg.get("broker.rate_limits.quote_calls_per_30s"))
+    assert limiter._limits["order"][0] == int(cfg.get("broker.rate_limits.order_calls_per_30s"))
+    assert captured["backoff"] == cfg.get("broker.reconnect_backoff_seconds")

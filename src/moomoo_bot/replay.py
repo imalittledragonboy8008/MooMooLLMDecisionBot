@@ -259,8 +259,7 @@ class BarReplay:
         # the replay sleep in real time. The live runtime keeps its own limiter.
         self.session = BrokerSession(
             self.broker,
-            rate_limiter=RateLimiter({"order": (10_000, 30.0), "quote": (10_000, 30.0),
-                                      "kline": (10_000, 30.0)}),
+            rate_limiter=RateLimiter({"order": (10_000, 30.0), "quote": (10_000, 30.0)}),
             sleep=lambda _: None)
         self.store = EvidenceStore(":memory:")
         self.calendar = MarketCalendar()

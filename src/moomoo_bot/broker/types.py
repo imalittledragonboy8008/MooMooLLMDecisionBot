@@ -15,6 +15,10 @@ class NotConnectedError(BrokerError):
     pass
 
 
+class RateLimitError(BrokerError):
+    """Broker quota exhausted (ret_code -11). Retrying immediately makes it worse."""
+
+
 @dataclass(frozen=True)
 class Quote:
     ticker: str

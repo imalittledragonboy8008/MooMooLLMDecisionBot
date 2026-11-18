@@ -209,9 +209,8 @@ execution:
     slippage_bps: 5.0
 
 budgets:
-  # temporary 2026-11-18 09:20-11:30 ET soak: operator requested no credit cap
-  daily_token_budget: 1000000000000
-  monthly_token_budget: 1000000000000
+  daily_token_budget: 2000000
+  monthly_token_budget: 30000000
   per_cycle_token_budget: 150000
   # Discretionary research for the same ticker is not re-run inside this window
   # unless the trigger is safety-critical, risk-reducing, or carries evidence
@@ -249,6 +248,13 @@ reviews:
   schedule_et: ["08:00", "12:30", "15:30"]   # stored as ET + resolved UTC instant
   # The leaderboard's rank-based portfolio checks reuse this same schedule
   # (plan P7) — there is deliberately no second schedule to drift out of sync.
+  # The agent's proposal horizon is parsed into one of these buckets and becomes
+  # a one-shot re-check deadline on the thesis: exit/reduce, or hold and renew
+  # the thesis with a new horizon (never extended silently).
+  horizon_review:
+    hours: 4                    # "hours" / intraday / current cycle
+    days: 3                     # "days", or any horizon text that does not parse
+    weeks: 14                   # "weeks" / months
 
 # ---------------------------------------------------------------------------
 # Leaderboard strategy (IMPLEMENTATION_PLAN P1–P8). Every number the strategy
@@ -423,16 +429,16 @@ measurement:
 agents:                               # IDs/versions are public metadata; credentials stay in secrets.yaml
   environment_id: env_00vsldwfsahoi7cwm9fm
   orchestrator: {model: default, prompt_version: v1}
-  news_macro_analyst: {agent_id: agent_00vsldx1cwqv4zbym35o, agent_version: 2, model: efficient, prompt_version: v1}
-  fundamental_analyst: {agent_id: agent_00vsldx9tjklcohzy3zp, agent_version: 2, model: efficient, prompt_version: v1}
-  technical_view: {enabled: false, agent_id: agent_00vsldy3ftypt232nu5i, agent_version: 3, model: efficient, prompt_version: v1}
-  portfolio_manager: {agent_id: agent_00vsldxgorfnkjk74txt, agent_version: 3, model: efficient, prompt_version: v1}
-  research_decision: {agent_id: agent_00vsldxoxx9moj8ofwnj, agent_version: 2, model: efficient, prompt_version: v1}
+  news_macro_analyst: {agent_id: agent_00vvwnkfy44xsvts9gal, agent_version: 1, model: efficient, prompt_version: v1}
+  fundamental_analyst: {agent_id: agent_00vvwnkr1npxczgy77lr, agent_version: 1, model: efficient, prompt_version: v1}
+  technical_view: {enabled: false, agent_id: agent_00vvwnkyltou8w1q8b74, agent_version: 1, model: efficient, prompt_version: v1}
+  portfolio_manager: {agent_id: agent_00vvwnl83xp1cikmghhv, agent_version: 1, model: efficient, prompt_version: v1}
+  research_decision: {agent_id: agent_00vvwnlez6m0woplhdvj, agent_version: 1, model: efficient, prompt_version: v1}
   # revise_min_severity: run the one revision only when the critic's severity
   # reaches this bar, it recommends revision, or it names contradictory evidence.
-  critic: {scope: exposure_changing, agent_id: agent_00vsldxwn4vlsuufza8t, agent_version: 2,
+  critic: {scope: exposure_changing, agent_id: agent_00vvwnln8bh8gdus8m3o, agent_version: 1,
            model: efficient, prompt_version: v1, revise_min_severity: 0.6}
-  interpretation: {agent_id: agent_00vsldwt8qpkw452s36i, agent_version: 4, model: efficient, prompt_version: v1}
+  interpretation: {agent_id: agent_00vvwnk0jpm9snri5qf4, agent_version: 1, model: efficient, prompt_version: v1}
 
 store:
   path: data/evidence.sqlite3
@@ -446,6 +452,7 @@ runtime:
   tick_seconds: 15
   max_cycles_per_tick: 8      # a tick stays bounded even if the queue refills
   feed_scan_limit: 200        # newest feed items examined per poll for unprocessed ones
+  feed_interpret_seconds: 120 # per-tick LLM budget; a backlog drains over later ticks
 
 # The replay fill model is pessimistic relative to paper: a buy crosses the ask
 # plus slippage, a sell hits the bid minus slippage, and every order pays a fee.

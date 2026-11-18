@@ -27,6 +27,7 @@ from .types import (
     OrderStatus,
     Position,
     Quote,
+    RateLimitError,
     ScreenRow,
 )
 
@@ -138,7 +139,10 @@ class MoomooMCPClient:
         body = self._mcp.call(tool, args or {})
         ret = body.get("ret_code")
         if ret not in (None, 0):
-            raise BrokerError(f"{tool}: ret_code={ret} {body.get('ret_msg', '')}".strip())
+            message = f"{tool}: ret_code={ret} {body.get('ret_msg', '')}".strip()
+            if ret == -11:
+                raise RateLimitError(message)
+            raise BrokerError(message)
         if body.get("s") not in (None, "ok"):
             raise BrokerError(f"{tool}: status={body.get('s')}")
         return body.get("data") or {}
@@ -302,8 +306,10 @@ class MoomooMCPClient:
         body = self._mcp.call("quote_stock_screen", args)
         ret = body.get("ret_code")
         if ret not in (None, 0):
-            raise BrokerError(
-                f"quote_stock_screen: ret_code={ret} {body.get('ret_msg', '')}".strip())
+            message = f"quote_stock_screen: ret_code={ret} {body.get('ret_msg', '')}".strip()
+            if ret == -11:
+                raise RateLimitError(message)
+            raise BrokerError(message)
         data = body.get("data") if isinstance(body.get("data"), dict) else body
         rows = data.get("items") or data.get("stock_list") or data.get("list") or []
         out: list[ScreenRow] = []

@@ -1,0 +1,32 @@
+import importlib.util
+from datetime import UTC, datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+_spec = importlib.util.spec_from_file_location(
+    "localagentsweeper", ROOT / "scripts" / "localagentsweeper.py")
+sweeper = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(sweeper)
+
+
+def test_position_list_gets_integer_market_and_pinned_account():
+    args = sweeper.tool_args("sim_trade_position_list", {},
+                             acc_id="5827152", market_id=100)
+    assert args == {"acc_id": "5827152", "market": 100}
+    assert isinstance(args["market"], int)  # -5 when the market is missing
+
+
+def test_history_orders_translate_dates_to_microseconds():
+    args = sweeper.tool_args("sim_trade_history_order_list",
+                             {"start": "2026-11-18", "end": "2026-11-18"},
+                             acc_id="5827152", market_id=100)
+    begin = int(datetime(2026, 11, 18, tzinfo=UTC).timestamp()) * 1_000_000
+    assert args["time_begin"] == begin
+    assert args["time_end"] == begin + 86_400_000_000 - 1
+    assert args["page_size"] == 100 and "start" not in args
+
+
+def test_quote_tools_are_not_account_scoped():
+    args = sweeper.tool_args("quote_stock_quote", {"code_list": ["US.NVDA"]},
+                             acc_id="5827152", market_id=100)
+    assert args == {"code_list": ["US.NVDA"]}
