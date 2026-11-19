@@ -39,11 +39,12 @@ class DiscoveryResult:
 
     def summary(self, day: str) -> str:
         def names(seq: tuple[str, ...]) -> str:
-            return ",".join(seq) if seq else "-"
+            return ", ".join(seq) if seq else "none"
 
-        return (f"discovery {day}: screened {self.screened}, active {len(self.active)} "
-                f"(low {len(self.low_vol)} / high {len(self.high_vol)}) "
-                f"added={names(self.added)} removed={names(self.removed)}")
+        return (f"Daily stock scan for {day}: screened {self.screened}, "
+                f"picked {len(self.active)} ({len(self.low_vol)} calm / "
+                f"{len(self.high_vol)} volatile) — added: {names(self.added)}; "
+                f"removed: {names(self.removed)}")
 
 
 def select(rows: Iterable[ScreenRow], *, active_names: int, high_vol_share: float,

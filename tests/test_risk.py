@@ -167,7 +167,7 @@ def test_spike_only_alerts_no_action(env):
     portfolio.refresh()
     risk.evaluate()
     assert fake.submit_count == 1  # only the initial buy; no risk sell
-    assert any("spike_unconfirmed" in a for a in alerts)
+    assert any("spiked then eased" in a for a in alerts)
 
 
 def test_sustained_reduce_sells_half(env):
@@ -187,7 +187,7 @@ def test_sustained_reduce_sells_half(env):
              if o.payload["side"] == "sell"]
     assert sells, "sustained reduce must author a sell"
     assert sells[0].payload["quantity"] == 50.0  # 50% of 100
-    assert any("auto-reduce" in a for a in alerts)
+    assert any("Risk engine: cutting NVDA" in a for a in alerts)
 
 
 def test_sustained_close_exits_full(env):
@@ -204,7 +204,7 @@ def test_sustained_close_exits_full(env):
     risk.observe("NVDA", "news_severity", "cluster:b", 0.8, [])
     portfolio.refresh()
     risk.evaluate()
-    assert any("auto-close" in a for a in alerts)
+    assert any("Risk engine: closing NVDA" in a for a in alerts)
     held = next((p.quantity for p in portfolio.refresh().positions if p.ticker == "NVDA"), 0.0)
     assert held == 0.0  # position fully exited
 
@@ -222,7 +222,7 @@ def test_hard_event_bypasses_caps(env):
     sells = [o for o in store.query(type="order", limit=10000)
              if o.payload["side"] == "sell"]
     assert sells and sells[0].payload["quantity"] == 100.0, "hard event must bypass cooldown caps"
-    assert any("hard-event" in a and "bypassed caps" in a for a in alerts)
+    assert any("hard-event" in a and "overrode the usual limits" in a for a in alerts)
 
 
 def test_cooldown_suppresses_non_hard(env):
@@ -238,7 +238,7 @@ def test_cooldown_suppresses_non_hard(env):
     sells = [o for o in store.query(type="order", limit=10000)
              if o.payload["side"] == "sell"]
     assert not sells  # within 30-min cooldown of last_action
-    assert any("suppressed by rate caps" in a for a in alerts)
+    assert any("too many risk actions" in a for a in alerts)
 
 
 def test_stale_data_defers_reduce(env):
@@ -252,7 +252,7 @@ def test_stale_data_defers_reduce(env):
     sells = [o for o in store.query(type="order", limit=10000)
              if o.payload["side"] == "sell"]
     assert not sells
-    assert any("stale data" in a for a in alerts)
+    assert any("prices are stale" in a for a in alerts)
 
 
 def test_exit_never_trapped_behind_failed_agent(env):
@@ -362,7 +362,7 @@ def test_observe_alert_is_edge_triggered(env):
         risk.evaluate()
         clock.advance(60)
         risk.observe("NVDA", "news_severity", "cluster:o", 0.45, [])
-    assert sum("risk observe NVDA" in a for a in alerts) == 1
+    assert sum("Risk rising on NVDA" in a for a in alerts) == 1
 
 
 def test_spike_recorded_once_per_crossing(env):
@@ -378,7 +378,7 @@ def test_spike_recorded_once_per_crossing(env):
         portfolio.refresh()
         risk.evaluate()
         clock.advance(60)
-    spike_alerts = [a for a in alerts if "spike_unconfirmed" in a]
+    spike_alerts = [a for a in alerts if "spiked then eased" in a]
     spike_recs = [r for r in store.query(type="risk_observation", subject="NVDA", limit=1000)
                   if r.payload.get("trend_state") == "spike_unconfirmed"]
     assert len(spike_alerts) == 1
@@ -424,7 +424,7 @@ def test_observe_alert_respects_hysteresis(env):
     clock.advance(2 * 3600)
     risk.evaluate()
     assert risk._tier.get("NVDA") == 2  # R ≈ 0.48 ≥ 0.30: tier stays reduce
-    assert not any("risk observe" in a for a in alerts)
+    assert not any("Risk rising on" in a for a in alerts)
 
 
 def test_auto_action_notifies_portfolio_manager(env):
@@ -526,7 +526,7 @@ def test_pm_only_starts_cycles_for_valid_allowed_tickers(env, ticker, investigat
 
     risk._client = SimpleNamespace(dispatch=dispatch)
     risk._triggers = SimpleNamespace(request_cycle=lambda t, event: cycles.append((t, event)))
-    result = risk._dispatch_pm(portfolio.snapshot(), 0.6, {"kind": "drawdown"}, clock())
+    result = risk._dispatch_pm(portfolio.snapshot(), 0.6, {"kind": "drawdown", "band": 0.05, "value": 0.06}, clock())
     assert result is success
     assert contexts[0]["candidate_tickers"] == config.get("universe.tickers")
     thresholds = contexts[0]["risk_thresholds"]
@@ -544,7 +544,7 @@ def test_pm_only_starts_cycles_for_valid_allowed_tickers(env, ticker, investigat
 def test_malformed_pm_response_keeps_monitoring_alive(env, raw):
     store, clock, config, fake, portfolio, engine, risk, alerts = env
     risk._client = SimpleNamespace(dispatch=lambda *args, **kwargs: raw)
-    assert not risk._dispatch_pm(portfolio.snapshot(), 0.6, {"kind": "drawdown"}, clock())
+    assert not risk._dispatch_pm(portfolio.snapshot(), 0.6, {"kind": "drawdown", "band": 0.05, "value": 0.06}, clock())
 
 
 def test_pm_empty_universe_never_falls_back_to_portfolio(env):
@@ -556,7 +556,7 @@ def test_pm_empty_universe_never_falls_back_to_portfolio(env):
            "abstain": False, "abstain_reason": None}
     risk._client = SimpleNamespace(dispatch=lambda *args, **kwargs: raw)
     risk._triggers = SimpleNamespace(request_cycle=lambda *args: cycles.append(args))
-    assert not risk._dispatch_pm(portfolio.snapshot(), 0.6, {"kind": "drawdown"}, clock())
+    assert not risk._dispatch_pm(portfolio.snapshot(), 0.6, {"kind": "drawdown", "band": 0.05, "value": 0.06}, clock())
     assert cycles == []
 
 
@@ -575,5 +575,5 @@ def test_pm_candidates_include_held_stocks_outside_universe(env):
                 "abstain": False, "abstain_reason": None}
 
     risk._client = SimpleNamespace(dispatch=dispatch)
-    assert risk._dispatch_pm(snapshot, 0.6, {"kind": "drawdown"}, clock())
+    assert risk._dispatch_pm(snapshot, 0.6, {"kind": "drawdown", "band": 0.05, "value": 0.06}, clock())
     assert contexts[0]["candidate_tickers"] == ["NVDA", "AMD"]

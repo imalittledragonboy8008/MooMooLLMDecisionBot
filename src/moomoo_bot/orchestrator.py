@@ -300,7 +300,8 @@ class Orchestrator:
                     ticker=cycle.ticker, recorded_at=started_at)
                 self._transition(cyc, "abandoned", actor="orchestrator",
                                  reason="cost governor: token budget exhausted — no new cycles (§12)")
-                self._notify(f"cycle {cycle.cycle_id} abstained: token budget exhausted")
+                self._notify(f"Skipped {cycle.ticker}: the AI budget for new "
+                             "research is used up — no trade decision made.")
                 return
 
             cooldown = float(config.get("budgets.research_cooldown_seconds", 0))
@@ -476,8 +477,12 @@ class Orchestrator:
         # §13: risk-reducing exits must not be blocked by an entries pause
         priority = "entry" if action == "buy" else "risk"
         self._execution.queue_decision(cyc.decision_id, priority=priority)
-        self._notify(f"decision {cyc.decision_id} approved: {action} {payload.get('ticker')} "
-                     f"target={payload.get('target_weight')}")
+        weight = payload.get("target_weight")
+        size = (f"{float(weight):.1%} of the account"
+                if isinstance(weight, (int, float)) else "size not set")
+        self._notify(f"{'Buy' if action == 'buy' else 'Sell'} approved: "
+                     f"{payload.get('ticker')} — {size} "
+                     f"(decision {cyc.decision_id[:8]})")
 
     # -- decision-log helpers ---------------------------------------------------------
 
@@ -528,13 +533,14 @@ class Orchestrator:
         except SchemaError as exc:
             log.error("decision %s: transition to %s rejected: %s",
                       cyc.decision_id, to_state, exc)
-            self._notify(f"decision {cyc.decision_id} halted: {to_state} rejected ({exc})")
+            self._notify(f"Decision on {cyc.ticker} stopped: the {to_state} step "
+                         f"was rejected ({exc}).")
             return False
         return True
 
     def _abandon(self, cyc: _Cycle, reason: str) -> None:
         if self._transition(cyc, "abandoned", actor="orchestrator", reason=reason):
-            self._notify(f"decision {cyc.decision_id} abstained: {reason}")
+            self._notify(f"Skipped {cyc.ticker}: {reason}.")
 
     def _append_proposal(self, cyc: _Cycle, payload: dict) -> None:
         self._store.append("proposal", payload, producer="orchestrator",
@@ -789,7 +795,7 @@ class Orchestrator:
                 resolved = resolve_et_schedule(hhmm, et.date())
             except ValueError as exc:
                 log.warning("skipping review schedule %s on %s: %s", hhmm, et.date(), exc)
-                self._notify(f"scheduled review {hhmm} on {et.date()} skipped: {exc}")
+                self._notify(f"Skipped the {hhmm} ET scheduled review: {exc}.")
                 continue
             instant = parse_utc(resolved["utc"])
             if instant <= now:
@@ -989,7 +995,7 @@ class EntryPipeline:
                     f"is after now {to_utc_iso(now)}")
         snap = self._portfolio.snapshot()
         if snap is None:
-            self._notify("entry pipeline: no portfolio snapshot — nothing proposed")
+            self._notify("No entries checked: portfolio data is unavailable.")
             return []
         baskets = self._baskets.current()
         clusters = latest_clusters(self._store, as_of=now)
@@ -1042,9 +1048,9 @@ class EntryPipeline:
                        "sizing": decision.as_dict(), "as_of": to_utc_iso(now)}
             self._triggers.request_cycle(row.ticker, trigger, lane="slow")
             fired.append(trigger)
-        self._notify(f"leaderboard bar close: {entries} entries, "
-                     f"{len(fired) - entries} reviews/reduces, {len(deferred)} deferred"
-                     + (f" ({'; '.join(deferred)})" if deferred else ""))
+        self._notify(f"Bar close: {entries} new buy(s) queued for review, "
+                     f"{len(fired) - entries} review/reduce, {len(deferred)} skipped"
+                     + (f" — {'; '.join(deferred)}" if deferred else ""))
         return fired
 
     def _event_kind(self, action: str, row: Any, band: str, persist: int,

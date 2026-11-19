@@ -254,10 +254,10 @@ class Runtime:
         backfill = self.recorder.backfill(self.tickers)
         self.started = True
         self.notifier.notify(
-            f"runtime started on paper account {acc_id}: "
-            f"{len(recovery['matched'])} orders reconciled, "
-            f"{len(recovery['ambiguous'])} ambiguous, "
-            f"{sum(backfill.values())} historical bars backfilled", "control")
+            f"Bot started on paper account {acc_id} — "
+            f"{len(recovery['matched'])} existing order(s) matched, "
+            f"{len(recovery['ambiguous'])} unclear, "
+            f"{sum(backfill.values())} price bars of history loaded.", "control")
         return {"paper_acc_id": acc_id, "recovery": recovery, "backfill": backfill}
 
     def close(self) -> None:
@@ -341,7 +341,8 @@ class Runtime:
                 self.baskets.reload()
         except Exception as exc:
             self._discovery_retry_at = now + retry
-            self._alert(f"discovery failed: {exc} — keeping the last universe")
+            self._alert(f"Daily stock scan failed ({exc}) — keeping the previous "
+                        "stock list.")
             return {"error": str(exc)}
         self._discovery_day = day
         self._discovery_retry_at = None
@@ -356,8 +357,8 @@ class Runtime:
         }
         self.store.append("discovery_snapshot", payload, producer="discovery",
                           subject=day.isoformat(), effective_at=now)
-        message = result.summary(day.isoformat()) + (f", universe +{len(added)}"
-                                                     if added else "")
+        message = result.summary(day.isoformat()) + (
+            f"; now tracking {len(added)} new ticker(s)" if added else "")
         log.info(message)
         self.notifier.notify(message, "control")
         return {**payload, "universe_added": added}
@@ -539,7 +540,9 @@ class Runtime:
                 variant = arg or "stop_entries"
                 if variant not in ("stop_entries", "cancel_orders", "flatten"):
                     self.notifier.notify(
-                        "usage: /pause [stop_entries|cancel_orders|flatten]", "control")
+                        "Usage: /pause stops new buys; /pause cancel_orders also "
+                        "cancels open buy orders; /pause flatten also sells "
+                        "everything.", "control")
                     continue
                 self.controls.pause(variant)
             elif command == "resume":
@@ -550,8 +553,8 @@ class Runtime:
                 self.controls.kill()
             else:
                 self.notifier.notify(
-                    f"unknown command /{command} — try /pause /resume /flatten /kill",
-                    "control")
+                    f"Unknown command /{command} — available: /pause, /resume, "
+                    "/flatten, /kill.", "control")
                 continue
             handled.append(command)
         return handled
@@ -613,7 +616,7 @@ class Runtime:
                 self.tick()
             except Exception as exc:  # one bad tick must not end the supervised run
                 log.exception("runtime tick failed")
-                self._alert(f"runtime tick failed: {exc}")
+                self._alert(f"The bot loop hit an error and will keep running: {exc}")
             try:
                 await asyncio.wait_for(stop.wait(), timeout=interval)
             except asyncio.TimeoutError:

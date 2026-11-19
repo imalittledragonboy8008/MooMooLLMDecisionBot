@@ -524,7 +524,7 @@ scenarios:
     expect:
       fills: 1
       orders: 1
-      reasons_contain: ["risk auto-close"]
+      reasons_contain: ["Risk engine: closing NVDA"]
       audits: {no_buy_fills: true}   # the only fill is the deterministic exit
 
   - id: aged_news_slow_lane

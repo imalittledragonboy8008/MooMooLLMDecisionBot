@@ -137,7 +137,7 @@ class PortfolioState:
             positions = tuple(self._session.get_positions())
             open_orders = tuple(self._session.get_open_orders())
         except NotConnectedError as exc:
-            self._enter_no_new_entries(f"gateway down: {exc}")
+            self._enter_no_new_entries(f"broker connection lost ({exc})")
             return self._snapshot
         except BrokerError as exc:
             log.error("broker refresh failed: %s — keeping last snapshot", exc)
@@ -153,7 +153,7 @@ class PortfolioState:
         try:
             rows = self._session.get_quotes(self._tickers)
         except NotConnectedError as exc:
-            self._enter_no_new_entries(f"gateway down: {exc}")
+            self._enter_no_new_entries(f"broker connection lost ({exc})")
             return self._snapshot
         except BrokerError as exc:
             batch_failed = True
@@ -200,7 +200,7 @@ class PortfolioState:
         try:
             rows = self._session.get_instrument_info(self._tickers)
         except NotConnectedError as exc:
-            self._enter_no_new_entries(f"gateway down: {exc}")
+            self._enter_no_new_entries(f"broker connection lost ({exc})")
             return self._snapshot
         except BrokerError as exc:
             log.warning("instrument metadata failed: %s — keeping last known", exc)
@@ -231,7 +231,8 @@ class PortfolioState:
             self._disconnected = True
             log.error("no-new-entries mode: %s", reason)
             if self._alert:
-                self._alert(f"no-new-entries: {reason}")
+                self._alert(f"New buys blocked — {reason}. Risk-reducing sells "
+                            "still work.")
         # Gateway restart loses quote subscriptions; re-subscribe on recovery.
         self._subscribed = False
         self._check_staleness(self._now())

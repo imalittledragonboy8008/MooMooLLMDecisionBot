@@ -274,7 +274,7 @@ def test_gateway_drop_after_a_good_refresh_marks_state_stale(env):
     assert report["state_fresh"] is False
     assert rt.portfolio.entries_allowed() is False
     assert env.fake.submit_count == 0
-    assert any("no-new-entries" in a for a in env.alerts)
+    assert any("New buys blocked" in a for a in env.alerts)
 
 
 def test_tick_order_runs_risk_before_cycles_and_orders(env):
@@ -640,7 +640,7 @@ def test_digest_emitted_once_after_friday_close_and_survives_restart(env):
     text = (env.tmp_path / "digests" / "digest-2026-11-20.txt").read_text(encoding="utf-8")
     assert "Weekly digest" in text and "upper bound on edge" in text
     assert env.store.latest("digest", subject="2026-11-20") is not None
-    assert any(s.startswith("[digest]") for s in rt.notifier.sent)
+    assert any(s.startswith("[DIGEST]") for s in rt.notifier.sent)
     assert rt.maybe_emit_digest() is None  # same process, same date
     restarted = friday_runtime(env)
     assert restarted.maybe_emit_digest() is None  # durable across restarts
@@ -748,8 +748,8 @@ def test_operator_commands_drive_controls_through_telegram(env):
     stub.pending = [("pause", "bogus"), ("wat", "")]
     assert rt.tick()["operator_commands"] == []
     assert not rt.control_state.paused
-    assert any("usage: /pause" in s for s in rt.notifier.sent)
-    assert any("unknown command /wat" in s for s in rt.notifier.sent)
+    assert any("Usage: /pause" in s for s in rt.notifier.sent)
+    assert any("Unknown command /wat" in s for s in rt.notifier.sent)
 
 
 def test_operator_kill_works_while_the_gateway_is_down(env):
@@ -788,7 +788,7 @@ def test_discovery_rewrites_baskets_and_adopts_names(env):
     assert {"AAPL", "XYZ"} <= set(rt.tickers)            # hot-adopted this tick
     assert {"AAPL", "XYZ"} <= set(rt.portfolio._tickers)
     assert env.store.latest("discovery_snapshot", DAY.date().isoformat()) is not None
-    assert any("discovery 2026-11-16" in m for m in rt.notifier.sent)
+    assert any("Daily stock scan for 2026-11-16" in m for m in rt.notifier.sent)
     assert rt.maybe_discover(now=env.clock()) is None    # once per trading day
 
 
@@ -800,7 +800,7 @@ def test_discovery_keeps_the_universe_when_the_screen_is_too_thin(env):
     out = rt.maybe_discover(now=env.clock())
     assert "error" in out
     assert env.baskets.current().baskets == before
-    assert any("discovery failed" in a for a in env.alerts)
+    assert any("Daily stock scan failed" in a for a in env.alerts)
 
 
 def test_build_live_wires_the_configured_rate_limits(tmp_path, monkeypatch):

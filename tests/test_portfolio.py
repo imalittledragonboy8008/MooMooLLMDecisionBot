@@ -114,7 +114,7 @@ def test_kill_reconnect_recovery(env):
     clock.advance(61)  # outage lasts past the staleness window
     assert ps.refresh() is ps.snapshot()  # last snapshot kept, reads fail closed
     assert ps.entries_allowed() is False
-    assert len(alerts) == 1 and "no-new-entries" in alerts[0]
+    assert len(alerts) == 1 and "New buys blocked" in alerts[0]
     ps.refresh()
     assert len(alerts) == 1  # alert once per outage, not per poll
 
