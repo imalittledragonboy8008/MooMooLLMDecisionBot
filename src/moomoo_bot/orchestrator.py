@@ -765,12 +765,15 @@ class Orchestrator:
         return fired
 
     def _review_tickers(self) -> list[str]:
-        """P7: scheduled checks cover open positions AND the current basket
-        leaders, so a name that has just earned a top-5 slot is reviewed before
-        it is ever bought. Held names come first and duplicates collapse."""
+        """P7: scheduled checks cover open positions AND the basket leaders, so
+        a name that has just earned a top slot is reviewed before it is ever
+        bought. Held names come first and duplicates collapse. Only the top
+        reviews.leader_top_n leaders per basket: ranks below that are researched
+        when their entry fires at bar close, and re-running them every schedule
+        only burns budget."""
         held = self._held_tickers()
         config = self._current_config()
-        top_n = int(config.get("leaderboard.entry.top_n", 5))
+        top_n = int(config.get("reviews.leader_top_n", 2))
         leaders = [r.ticker for r in latest_rows(self._store, as_of=self._now())
                    if r.top_n and r.eligible and r.rank is not None and r.rank <= top_n]
         return list(dict.fromkeys(held + leaders))

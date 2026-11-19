@@ -1,5 +1,7 @@
 """S8 tests: chunk/reduce, fan-out bounds, independent retry/repair budgets."""
 
+from datetime import datetime, timezone
+
 import pytest
 
 from moomoo_bot.config import ConfigSnapshot
@@ -110,6 +112,30 @@ def test_short_item_whole_with_links_and_hints(env):
     assert ctx["hints_authoritative"] is False
     assert ctx["laya_hints"]["matched_sentences"]
     assert ledger.day_spent == 100
+
+
+def test_daily_budget_restarts_at_the_configured_local_time():
+    now = {"t": datetime(2026, 11, 19, 13, 0, tzinfo=timezone.utc)}  # 21:00 SGT
+    ledger = BudgetLedger(make_config(**{"budgets.daily_token_budget": 1000,
+                                         "budgets.day_reset_local": "22:30"}),
+                          now=lambda: now["t"])
+    ledger.debit(1000)
+    assert ledger.remaining() == 0
+    now["t"] = datetime(2026, 11, 19, 14, 29, tzinfo=timezone.utc)  # 22:29 SGT
+    assert ledger.remaining() == 0
+    now["t"] = datetime(2026, 11, 19, 14, 30, tzinfo=timezone.utc)  # 22:30 SGT
+    assert ledger.remaining() == 1000
+
+
+def test_bad_budget_boundary_falls_back_to_utc_days():
+    now = {"t": datetime(2026, 11, 19, 23, 59, tzinfo=timezone.utc)}
+    ledger = BudgetLedger(make_config(**{"budgets.daily_token_budget": 100,
+                                         "budgets.day_reset_local": "midnight"}),
+                          now=lambda: now["t"])
+    ledger.debit(100)
+    assert ledger.remaining() == 0
+    now["t"] = datetime(2026, 11, 20, 0, 1, tzinfo=timezone.utc)
+    assert ledger.remaining() == 100
 
 
 def test_keepalive_runs_before_every_attempt():

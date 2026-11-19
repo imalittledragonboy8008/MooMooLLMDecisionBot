@@ -211,6 +211,10 @@ execution:
 budgets:
   daily_token_budget: 2000000
   monthly_token_budget: 30000000
+  # The daily allowance restarts at this operator-local time (see
+  # notifications.operator_timezone), just before the US open, so the session
+  # gets the whole day's budget instead of spending it overnight on news.
+  day_reset_local: "22:30"
   per_cycle_token_budget: 150000
   # Discretionary research for the same ticker is not re-run inside this window
   # unless the trigger is safety-critical, risk-reducing, or carries evidence
@@ -249,6 +253,9 @@ feeds:
 
 reviews:
   schedule_et: ["08:00", "12:30", "15:30"]   # stored as ET + resolved UTC instant
+  # Timer checks re-research held positions plus only the top N leaders per
+  # basket; deeper ranks are researched when their entry fires at bar close.
+  leader_top_n: 2
   # The leaderboard's rank-based portfolio checks reuse this same schedule
   # (plan P7) — there is deliberately no second schedule to drift out of sync.
   # The agent's proposal horizon is parsed into one of these buckets and becomes

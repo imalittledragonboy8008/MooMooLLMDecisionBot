@@ -1010,6 +1010,16 @@ def test_ineligible_and_out_of_top_five_leaders_are_not_reviewed(monkeypatch):
     assert queued(env) == []
 
 
+def test_only_the_top_two_leaders_get_timer_reviews(monkeypatch):
+    """Ranks below reviews.leader_top_n are researched when their entry fires,
+    not on every scheduled review."""
+    env = make_env(monkeypatch)
+    write_row(env, "NVDA", rank=3)
+    c = cycle_env(env)
+    assert c.orch.scheduled_reviews_due() == []
+    assert queued(env) == []
+
+
 def test_a_blocked_leader_is_still_reviewed(monkeypatch):
     """A block stops an ENTRY, not an operator review of the name."""
     env = make_env(monkeypatch)

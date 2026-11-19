@@ -16,8 +16,9 @@ import hashlib
 import logging
 import re
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Protocol
+from zoneinfo import ZoneInfo
 
 from .clock import now_utc, parse_utc
 from .config import ConfigSnapshot
@@ -49,6 +50,19 @@ class BudgetLedger:
         self._daily = config.get("budgets.daily_token_budget", 2_000_000)
         self._monthly = config.get("budgets.monthly_token_budget", 30_000_000)
         self._now = now
+        # The budget day starts at budgets.day_reset_local in the operator's
+        # timezone (22:30 SGT by config: just before the US open), so overnight
+        # news cannot spend the allowance the session needs. Bad config falls
+        # back to UTC calendar days rather than freezing dispatch.
+        try:
+            self._day_tz: Any = ZoneInfo(
+                config.get("notifications.operator_timezone", "Asia/Singapore"))
+            hh, mm = (int(p) for p in str(
+                config.get("budgets.day_reset_local", "00:00")).split(":"))
+            self._day_start = timedelta(hours=hh, minutes=mm)
+        except (ValueError, KeyError):
+            log.warning("invalid budgets.day_reset_local/operator_timezone; using UTC days")
+            self._day_tz, self._day_start = None, timedelta(0)
         self._day: Any = None
         self._month: Any = None
         self.day_spent = 0
@@ -57,6 +71,8 @@ class BudgetLedger:
 
     def _roll(self) -> None:
         now = self._now()
+        if self._day_tz is not None:
+            now = now.astimezone(self._day_tz) - self._day_start
         if self._day != now.date():
             self._day = now.date()
             self.day_spent = 0
