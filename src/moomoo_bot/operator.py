@@ -209,6 +209,36 @@ class OperatorControls:
                               "control")
         self.record_activity()
 
+    def status(self, *, refresh: bool = True) -> str:
+        """Read-only health summary for /status (§13): posture, session, book.
+        refresh=False answers from the cached snapshot (poller thread must not
+        touch the broker session)."""
+        if refresh:
+            self._portfolio.ensure_fresh()
+        snap = self._portfolio.snapshot()
+        posture = ("killed" if self.control_state.killed else
+                   "paused (new buys blocked)" if self.control_state.paused else "active")
+        parts = [f"trading {posture}",
+                 "regular session" if self._calendar.is_regular_session(self._now())
+                 else "outside regular session"]
+        if snap is None:
+            parts.append("no portfolio data — gateway down")
+        else:
+            parts.append(f"equity ${snap.account.equity:,.0f} "
+                         f"(cash ${snap.account.cash:,.0f})")
+            if snap.positions:
+                parts.append("positions: " + "; ".join(
+                    f"{p.ticker} {p.quantity:g} @ {p.avg_cost:.2f} "
+                    f"({p.unrealized_pl:+,.0f})" for p in snap.positions))
+            else:
+                parts.append("no positions")
+            if snap.open_orders:
+                parts.append(f"{len(snap.open_orders)} open order(s)")
+            if not self._portfolio.is_fresh():
+                age = (self._now() - snap.as_of).total_seconds() / 60
+                parts.append(f"snapshot {age:.0f} min old")
+        return self._notifier.notify("Status: " + ", ".join(parts) + ".", "control")
+
     def flatten(self, *, operator: str = "operator") -> dict[str, Any]:
         return self._preempt("flatten", operator)
 

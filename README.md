@@ -48,7 +48,7 @@ sessions (see below).
 | --- | --- |
 | Single-instance lock (`<store>.lock`, OS-held, crash-safe); startup gated on intent-ledger reconciliation | Done, tested |
 | End-to-end wiring incl. weekly digest delivery (repo file + Telegram, exactly-once per date) and live Telegram notifications | Done, tested |
-| Operator commands over Telegram (`/pause` variants, `/resume`, `/flatten`, `/kill`; operator-chat-only; stale offline commands discarded on restart) | Done, tested |
+| Operator commands over Telegram (`/pause` variants, `/resume`, `/status`, `/flatten`, `/kill`; operator-chat-only; stale offline commands discarded on restart) | Done, tested |
 | Agent output contracts (`src/moomoo_bot/contracts/`): schema + supplied-evidence validation before research is used; application-owned reference prices; PM investigations restricted to candidate tickers | Done, tested |
 | Failure injection: agent timeout/invalid output, gateway drop, crash mid-order, stale data, budget exhaustion — all logged, nothing silent | Done, tested |
 | Exits never trapped: with every agent disabled, hard-event risk close, flatten, kill and risk exits under kill all function | Done, tested |

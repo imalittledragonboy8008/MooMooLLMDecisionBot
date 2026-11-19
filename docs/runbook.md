@@ -56,6 +56,7 @@ discarded at startup — a stale `/flatten` never fires on restart.
 | `/pause cancel_orders` | Pause + cancel resting **entry** orders (risk exits untouched). |
 | `/pause flatten` | Pause + cancel entries + exit all positions. |
 | `/resume` | Clears pause and kill, re-arms the drawdown kill switch. |
+| `/status` | Read-only summary: posture, session, equity/cash, positions and PnL. |
 | `/flatten` | Exits all positions ahead of in-flight cycles; entries cancelled. |
 | `/kill` | Flatten + block everything until `/resume`. |
 

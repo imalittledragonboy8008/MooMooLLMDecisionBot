@@ -36,7 +36,6 @@ baskets:
     - AMZN
     - BRK.B
     - COST
-    - CSCO
     - GEV
     - GOOG
     - GOOGL
@@ -47,6 +46,7 @@ baskets:
     - UNH
     - V
     - WMT
+    - XOM
   high_vol:
     label: High-volatility growth / momentum
     tickers:
@@ -56,11 +56,11 @@ baskets:
     - AVGO
     - DELL
     - INTC
-    - LRCX
     - MRVL
     - MU
     - NVDA
     - ORCL
+    - PANW
     - PLTR
     - SNDK
     - SPCX

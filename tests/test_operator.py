@@ -143,6 +143,31 @@ def test_resume_clears_pause_and_kill(env):
     assert not e["controls"].control_state.killed
 
 
+def test_status_reports_posture_book_and_positions(env):
+    e = env
+    buy(e["engine"], e["store"], e["config"], e["clock"], "NVDA", 100)
+    e["portfolio"].refresh()
+    text = e["controls"].status()
+    assert "trading active" in text and "regular session" in text
+    assert "positions: NVDA 100 @" in text
+    e["controls"].pause("stop_entries")
+    assert "trading paused" in e["controls"].status()
+    e["controls"].kill()
+    assert "trading killed" in e["controls"].status()
+
+
+def test_status_reports_gateway_down(env):
+    e = env
+    e["fake"].drop_connection()
+
+    def refuse():
+        raise BrokerError("gateway down")
+
+    e["fake"].connect = refuse
+    e["portfolio"]._snapshot = None
+    assert "no portfolio data" in e["controls"].status()
+
+
 def test_flatten_preempts_and_exits(env):
     e = env
     buy(e["engine"], e["store"], e["config"], e["clock"], "NVDA", 100)

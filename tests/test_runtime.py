@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from dataclasses import replace
 from datetime import timedelta, timezone
 from types import SimpleNamespace
@@ -210,14 +211,15 @@ def test_start_refuses_without_a_pinned_paper_account(env):
 
 def test_start_connects_reconciles_and_backfills(env):
     rt = env.runtime
+    pin = str(env.config.get("broker.paper_acc_id"))
     out = rt.start()
-    assert out["paper_acc_id"] == 5827152
+    assert out["paper_acc_id"] == int(pin)
     assert set(out["recovery"]) >= {"matched", "ambiguous"}
     assert rt.started and rt.execution.ready
     assert sum(out["backfill"].values()) > 0
     bars = env.store.query(type="bar", subject="NVDA", limit=1000)
     assert bars and all(b.payload["completed"] for b in bars)
-    assert any("5827152" in m for m in rt.notifier.sent)
+    assert any(pin in m for m in rt.notifier.sent)
 
 
 def test_restart_recovers_before_any_submission(env):
@@ -745,11 +747,37 @@ def test_operator_commands_drive_controls_through_telegram(env):
     assert rt.tick()["operator_commands"] == ["kill", "resume"]
     assert not rt.control_state.killed and not rt.control_state.paused
 
+    stub.pending = [("status", "")]
+    assert rt.tick()["operator_commands"] == ["status"]
+    assert any("Status:" in s for s in rt.notifier.sent)
+
     stub.pending = [("pause", "bogus"), ("wat", "")]
     assert rt.tick()["operator_commands"] == []
     assert not rt.control_state.paused
     assert any("Usage: /pause" in s for s in rt.notifier.sent)
     assert any("Unknown command /wat" in s for s in rt.notifier.sent)
+
+
+def test_background_poller_answers_status_mid_tick(env):
+    stub = StubTelegram()
+    rt = make_runtime(env, telegram=stub)
+    rt.start()
+    rt.tick()  # prime + cached snapshot for refresh=False
+    rt._start_telegram_poller(interval=0.01)
+    try:
+        stub.pending = [("status", "")]
+        deadline = time.time() + 5
+        while not any("Status:" in s for s in rt.notifier.sent):
+            assert time.time() < deadline, "poller never answered /status"
+            time.sleep(0.01)
+        # mutating commands wait for the tick instead of touching the broker
+        stub.pending = [("pause", "")]
+        time.sleep(0.1)
+        assert not rt.control_state.paused
+        assert rt.tick()["operator_commands"] == ["pause"]
+        assert rt.control_state.paused
+    finally:
+        rt._poller_stop.set()
 
 
 def test_operator_kill_works_while_the_gateway_is_down(env):

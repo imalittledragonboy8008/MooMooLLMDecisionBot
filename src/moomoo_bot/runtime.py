@@ -25,6 +25,8 @@ import contextlib
 import json
 import logging
 import os
+import queue
+import threading
 import time
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
@@ -175,6 +177,9 @@ class Runtime:
         self.notifier = notifier or TelegramNotifier(cfg, now=now)
         self._telegram = telegram
         self._telegram_primed = telegram is None
+        self._cmd_queue: queue.Queue[tuple[str, str]] = queue.Queue()
+        self._poller: threading.Thread | None = None
+        self._poller_stop = threading.Event()
         self._alert = alert or (lambda message: self.notifier.notify(message, "alert"))
         # every ranked basket name needs a quote and instrument facts, not just
         # the five-name research universe — otherwise it fails eligibility closed
@@ -527,37 +532,80 @@ class Runtime:
 
     def poll_operator_commands(self) -> list[str]:
         """Telegram operator commands (§13). Runs even when the gateway is
-        down — kill/flatten must never depend on broker reachability."""
+        down — kill/flatten must never depend on broker reachability.
+
+        Commands normally arrive from the background poller (the tick can take
+        minutes); without one — tests, direct ticks — they are read here.
+        Mutating commands execute on the tick thread so broker/store access
+        stays single-threaded; /status answers on the poller from the cache."""
         if self._telegram is None:
             return []
         if not self._telegram_primed:
             self._telegram.drain()  # stale offline commands never fire on restart
             self._telegram_primed = True
             return []
+        if self._poller is None:  # no background poller: read here as before
+            for item in self._telegram.poll_commands():
+                self._cmd_queue.put(item)
         handled: list[str] = []
-        for command, arg in self._telegram.poll_commands():
-            if command == "pause":
-                variant = arg or "stop_entries"
-                if variant not in ("stop_entries", "cancel_orders", "flatten"):
-                    self.notifier.notify(
-                        "Usage: /pause stops new buys; /pause cancel_orders also "
-                        "cancels open buy orders; /pause flatten also sells "
-                        "everything.", "control")
-                    continue
-                self.controls.pause(variant)
-            elif command == "resume":
-                self.controls.resume()
-            elif command == "flatten":
-                self.controls.flatten()
-            elif command == "kill":
-                self.controls.kill()
-            else:
-                self.notifier.notify(
-                    f"Unknown command /{command} — available: /pause, /resume, "
-                    "/flatten, /kill.", "control")
-                continue
-            handled.append(command)
+        while True:
+            try:
+                command, arg = self._cmd_queue.get_nowait()
+            except queue.Empty:
+                break
+            if self._dispatch_command(command, arg):
+                handled.append(command)
         return handled
+
+    def _dispatch_command(self, command: str, arg: str) -> bool:
+        if command == "pause":
+            variant = arg or "stop_entries"
+            if variant not in ("stop_entries", "cancel_orders", "flatten"):
+                self.notifier.notify(
+                    "Usage: /pause stops new buys; /pause cancel_orders also "
+                    "cancels open buy orders; /pause flatten also sells "
+                    "everything.", "control")
+                return False
+            self.controls.pause(variant)
+        elif command == "resume":
+            self.controls.resume()
+        elif command == "status":
+            self.controls.status()
+        elif command == "flatten":
+            self.controls.flatten()
+        elif command == "kill":
+            self.controls.kill()
+        else:
+            self.notifier.notify(
+                f"Unknown command /{command} — available: /pause, /resume, "
+                "/status, /flatten, /kill.", "control")
+            return False
+        return True
+
+    def _start_telegram_poller(self, interval: float = 5.0) -> None:
+        """Read Telegram from a daemon thread so commands answer within seconds
+        even while a tick is blocked on agents. Mutating commands are queued for
+        the tick; /status replies immediately from the cached snapshot."""
+        if self._telegram is None or self._poller is not None:
+            return
+        if not self._telegram_primed:
+            self._telegram.drain()
+            self._telegram_primed = True
+        self._poller = threading.Thread(target=self._poll_telegram, args=(interval,),
+                                        name="telegram-poller", daemon=True)
+        self._poller.start()
+
+    def _poll_telegram(self, interval: float) -> None:
+        while not self._poller_stop.wait(interval):
+            try:
+                for command, arg in self._telegram.poll_commands():
+                    if command == "status":
+                        # no broker call here: the session stays tick-owned
+                        self.controls.status(refresh=False)
+                    else:
+                        self._cmd_queue.put((command, arg))
+            except Exception:  # a Telegram outage must not end the poller
+                log.warning("telegram poll failed", exc_info=True)
 
     def tick(self, *, now: datetime | None = None) -> dict[str, Any]:
         now = now or self._now()
@@ -611,16 +659,20 @@ class Runtime:
                          else self.config.get("runtime.tick_seconds", 15))
         stop = stop if stop is not None else asyncio.Event()
         self.start()
-        while not stop.is_set():
-            try:
-                self.tick()
-            except Exception as exc:  # one bad tick must not end the supervised run
-                log.exception("runtime tick failed")
-                self._alert(f"The bot loop hit an error and will keep running: {exc}")
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=interval)
-            except asyncio.TimeoutError:
-                pass
+        self._start_telegram_poller()
+        try:
+            while not stop.is_set():
+                try:
+                    self.tick()
+                except Exception as exc:  # one bad tick must not end the supervised run
+                    log.exception("runtime tick failed")
+                    self._alert(f"The bot loop hit an error and will keep running: {exc}")
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=interval)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            self._poller_stop.set()
 
 
 def build_live(*, config_path: str | Path = DEFAULT_CONFIG_PATH,
