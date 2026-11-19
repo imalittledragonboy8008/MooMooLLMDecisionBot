@@ -335,7 +335,7 @@ def test_an_unconfirmed_leader_is_not_proposed(monkeypatch):
 
 
 def test_rank_six_is_never_proposed_even_on_an_inconsistent_row(monkeypatch):
-    env = make_env(monkeypatch)
+    env = make_env(monkeypatch, cfg=config_with(leaderboard__entry__top_n=5))
     write_row(env, "NVDA", rank=6, top_n=False, entry_ready=True)
     assert env.pipeline.on_bar_close() == []
     assert env.pipeline.entry_block_reason("NVDA") is not None
@@ -771,7 +771,7 @@ def test_an_unranked_name_is_refused(monkeypatch):
     ({"entry_ready": False}, "not confirmed for 2 consecutive completed bars"),
 ])
 def test_every_rejection_path_names_itself(monkeypatch, over, fragment):
-    env = make_env(monkeypatch)
+    env = make_env(monkeypatch, cfg=config_with(leaderboard__entry__top_n=5))
     write_row(env, "NVDA", **over)
     assert fragment in env.pipeline.entry_block_reason("NVDA")
 
@@ -787,7 +787,7 @@ def test_the_gate_is_config_driven(monkeypatch):
 
 
 def test_the_validator_refuses_a_buy_that_the_gate_blocks(monkeypatch):
-    env = make_env(monkeypatch)
+    env = make_env(monkeypatch, cfg=config_with(leaderboard__entry__top_n=5))
     write_row(env, "NVDA", rank=6, top_n=False, entry_ready=False)
     c = cycle_env(env, target=0.05)
     result = c.validator.validate(proposal("NVDA", 0.05, c.eid), "d1", env.clock())

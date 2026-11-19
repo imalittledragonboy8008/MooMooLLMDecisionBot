@@ -396,7 +396,7 @@ leaderboard:
     max_target_weight: 0.08
 
   entry:
-    top_n: 5                          # only ranks 1–5 are tradeable; rank 6 is never promoted
+    top_n: 10                         # only ranks 1–10 are tradeable; rank 11 is never promoted
     # 2 consecutive COMPLETED bars is also what enforces the plan's "propose at
     # bar t+1": a name first ranked at bar t has persistence 1, so it is not
     # entry_ready and cannot be proposed until bar t+1's close. There is no

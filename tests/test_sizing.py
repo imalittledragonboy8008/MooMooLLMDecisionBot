@@ -534,7 +534,8 @@ def test_basket_capacity_counts_only_ready_top_five():
     rows = [row("NVDA", "high_vol", 1, True), row("AMD", "high_vol", 2, True),
             row("TSLA", "high_vol", 3, False), row("MU", "high_vol", 6, True),
             row("SPY", "broad_etf", 1, True), row("QQQ", "broad_etf", 2, True)]
-    assert basket_capacity(rows, CFG) == {"high_vol": 2, "broad_etf": 2}
+    assert basket_capacity(rows, config_with(leaderboard__entry__top_n=5)) == {
+        "high_vol": 2, "broad_etf": 2}
 
 
 def test_blocked_capacity_stays_cash_rather_than_going_to_rank_six():

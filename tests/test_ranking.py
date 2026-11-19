@@ -232,7 +232,7 @@ def test_ranks_and_percentiles_are_within_basket(tmp_path):
 
 
 def test_only_the_top_five_are_flagged(tmp_path):
-    rows = refresh(make_env(tmp_path))
+    rows = refresh(make_env(tmp_path, cfg=config_with(leaderboard__entry__top_n=5)))
     assert sorted(r.ticker for r in rows if r.top_n) == sorted(ORDER[:5] + ["SPY", "QQQ"])
     tail = by_ticker(rows)
     assert tail["AVGO"].rank == 6 and not tail["AVGO"].top_n
@@ -248,7 +248,7 @@ def test_first_bar_is_not_entry_ready(tmp_path):
 
 
 def test_two_consecutive_bars_make_the_top_five_entry_ready(tmp_path):
-    env = make_env(tmp_path)
+    env = make_env(tmp_path, cfg=config_with(leaderboard__entry__top_n=5))
     refresh(env)
     advance(env)
     rows = refresh(env)
@@ -260,7 +260,8 @@ def test_two_consecutive_bars_make_the_top_five_entry_ready(tmp_path):
 
 def test_streak_resets_when_a_name_leaves_the_top_five(tmp_path):
     # window 1 isolates persistence from smoothing lag
-    env = make_env(tmp_path, cfg=config_with(leaderboard__smoothing__bars=1))
+    env = make_env(tmp_path, cfg=config_with(leaderboard__smoothing__bars=1,
+                                             leaderboard__entry__top_n=5))
     refresh(env)
     advance(env)
     env.features.strengths["NVDA"] = 0.0
@@ -301,7 +302,8 @@ def test_rank_six_is_never_promoted_into_a_blocked_slot(tmp_path):
         **BASKETS["baskets"],
         "leveraged": {"tickers": ["TQQQ", "SOXL", "UPRO", "SPXL", "TNA", "LABU"]}}}
     env = make_env(tmp_path, baskets=baskets,
-                   cfg=config_with(leaderboard__ceilings__leveraged=0.10))
+                   cfg=config_with(leaderboard__ceilings__leveraged=0.10,
+                                   leaderboard__entry__top_n=5))
     refresh(env)
     advance(env)
     rows = [r for r in refresh(env) if r.basket == "leveraged"]
