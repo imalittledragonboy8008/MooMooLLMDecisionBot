@@ -17,7 +17,8 @@ from moomoo_bot.clock import ET, parse_utc
 from moomoo_bot.config import ConfigSnapshot
 from moomoo_bot.execution import ExecutionEngine, PRIORITY_RANK
 from moomoo_bot.interpret import AgentError, BudgetLedger, QcaClient
-from moomoo_bot.orchestrator import Orchestrator, horizon_review_deadline
+from moomoo_bot.orchestrator import (Orchestrator, entry_review_deadline,
+                                     horizon_review_deadline)
 from moomoo_bot.portfolio import PortfolioState
 from moomoo_bot.store.decision_log import append_transition, current_state
 from moomoo_bot.store.schemas import TERMINAL_DECISION_STATES, SchemaError
@@ -367,11 +368,15 @@ def test_horizon_review_fires_once_and_hold_renews(env):
     e = env
     seed_position(e)
     e["orch"].run(e["cycle"])
-    review_by = parse_utc(e["store"].latest("thesis", subject="NVDA").payload["review_by"])
+    thesis = e["store"].latest("thesis", subject="NVDA")
+    review_by = parse_utc(thesis.payload["review_by"])
     e["clock"].t = review_by + timedelta(seconds=1)
     due = e["orch"].horizon_reviews_due()
     assert [d["ticker"] for d in due] == ["NVDA"]
     assert e["orch"].horizon_reviews_due() == []  # one review per thesis
+    flags = [r for r in e["store"].query(type="thesis_update", limit=10)
+             if r.payload.get("flag") == "horizon_review_requested"]
+    assert len(flags) == 1 and flags[0].payload["thesis_id"] == thesis.id
     cycle = e["triggers"].dequeue()
     assert cycle is not None and cycle.triggers[0]["kind"] == "horizon_review"
     e["transport"].prop = proposal(e["iid"], action="hold", target=0.10, horizon="days")
@@ -390,6 +395,76 @@ def test_horizon_review_bypasses_research_cooldown(env):
                        interpretation_ids=[], source_item_ids=[],
                        triggers=[{"kind": "horizon_review"}])
     assert e["orch"]._cooldown_reason(cycle, now, 900.0, False) is None
+
+
+# -- entry horizons + actionable invalidation (review item 6) ---------------------
+
+
+def test_entry_thesis_review_deadline_is_clamped_to_entry_max(env):
+    e = env
+    now = e["clock"]()
+    cycle = CycleInput(cycle_id="c-entry", ticker="NVDA", lane="fast",
+                       interpretation_ids=[e["iid"]], source_item_ids=[e["sid"]],
+                       triggers=[{"kind": "leaderboard_entry", "rank": 1}])
+    e["orch"].run(cycle)
+    thesis = e["store"].latest("thesis", subject="NVDA")
+    assert thesis.payload["status"] == "active"
+    assert thesis.payload["horizon"] == "weeks"  # the agent's own words are kept
+    # ... but an entry is re-checked on the short bucket, not in 14 days
+    assert parse_utc(thesis.payload["review_by"]) == now + timedelta(hours=4)
+
+
+def test_entry_review_deadline_takes_the_shorter_of_horizon_and_cap(env):
+    now = env["clock"]()
+    config = make_config(**{"reviews.horizon_review": {
+        "hours": 4, "days": 3, "weeks": 14, "entry_max": "days"}})
+    assert entry_review_deadline("a few hours", now, config) == now + timedelta(hours=4)
+    assert entry_review_deadline("weeks", now, config) == now + timedelta(days=3)
+    assert entry_review_deadline("", now, config) == now + timedelta(days=3)
+
+
+def test_invalidation_while_open_requests_exactly_one_review(env, caplog):
+    e = env
+    seed_position(e)
+    e["orch"].run(e["cycle"])  # active thesis over an open position
+    cid = e["store"].append("interpretation", {"ticker": "NVDA", "relevant": True,
+                                               "sentiment": "bearish", "category": "earnings",
+                                               "thesis_impact": "contradicts", "importance": 0.9,
+                                               "supporting_evidence": [], "uncertainty": 0.1,
+                                               "abstain": False, "reasoning_summary": "demand fading",
+                                               "source_item_id": e["sid"], "source": "news"},
+                            producer="test", subject=e["sid"], recorded_at=e["clock"]())
+    cycle2 = CycleInput(cycle_id="c2", ticker="NVDA", lane="fast",
+                        interpretation_ids=[cid], source_item_ids=[e["sid"]],
+                        triggers=[{"kind": "interpretation", "priority": 0.9}])
+    e["transport"].prop = proposal(cid, action="hold", target=0.10)
+    with caplog.at_level("WARNING", logger="moomoo_bot.orchestrator"):
+        e["orch"].run(cycle2)
+    assert e["store"].latest("thesis", subject="NVDA").payload["status"] == "invalidated"
+    # a hold citing nothing newer than the invalidation is a silent resurrection
+    assert any("does NOT renew the thesis" in r.getMessage() for r in caplog.records)
+    review = e["triggers"].dequeue()
+    assert review is not None and review.ticker == "NVDA"
+    assert review.triggers[0]["kind"] == "scheduled_review"
+    assert review.triggers[0]["reason"] == "invalidated_but_open"
+    assert e["triggers"].dequeue() is None  # exactly one follow-up cycle
+
+    # evidence recorded AFTER the invalidation may renew it: the thesis is active
+    e["clock"].advance(60)
+    fresh = e["store"].append("interpretation", {"ticker": "NVDA", "relevant": True,
+                                                 "sentiment": "bullish", "category": "earnings",
+                                                 "thesis_impact": "supports", "importance": 0.8,
+                                                 "supporting_evidence": [], "uncertainty": 0.2,
+                                                 "abstain": False, "reasoning_summary": "rebuttal",
+                                                 "source_item_id": e["sid"], "source": "news"},
+                              producer="test", subject=e["sid"], recorded_at=e["clock"]())
+    cycle3 = CycleInput(cycle_id="c3", ticker="NVDA", lane="slow",
+                        interpretation_ids=[fresh], source_item_ids=[e["sid"]], triggers=[])
+    e["transport"].prop = proposal(fresh, action="hold", target=0.10, horizon="days")
+    e["orch"].run(cycle3)
+    renewed = e["store"].latest("thesis", subject="NVDA")
+    assert renewed.payload["status"] == "active"
+    assert renewed.payload["horizon"] == "days"
 
 
 def test_revision_failure_abandons_from_criticized(env):

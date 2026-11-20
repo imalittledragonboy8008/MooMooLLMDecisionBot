@@ -243,6 +243,12 @@ feeds:
                                       # RSS serves years-old evergreen quote pages, and they
                                       # starved fresh items in the interpretation backlog
   sec_forms: [8-K, 10-K, 10-Q]
+  # Bounded per-poll retry for 429/5xx only (other 4xx never retried): two extra
+  # attempts with the backoffs below, then the feed is marked failed for the poll.
+  retry_attempts: 2
+  retry_backoff_seconds: [2, 8]
+  # One WARNING per feed at this many consecutive failed polls (INFO on recovery).
+  failure_warn_threshold: 3
   news_urls: ["https://news.google.com/rss/search?q={ticker}%20stock&hl=en-US&gl=US&ceid=US:en"]
   earnings_urls: []                   # optional primary-source earnings RSS/Atom
   macro_urls:
@@ -265,6 +271,9 @@ reviews:
     hours: 4                    # "hours" / intraday / current cycle
     days: 3                     # "days", or any horizon text that does not parse
     weeks: 14                   # "weeks" / months
+    # Leaderboard-entry theses are momentum bets: their review deadline is the
+    # shorter of the horizon above and this bucket (hours|days|weeks).
+    entry_max: hours
 
 # ---------------------------------------------------------------------------
 # Leaderboard strategy (IMPLEMENTATION_PLAN P1–P8). Every number the strategy
@@ -464,6 +473,7 @@ runtime:
   cycles_budget_seconds: 240  # wall-time cap for cycles per tick; keeps quote refreshes and bar closes flowing
   feed_scan_limit: 200        # newest feed items examined per poll for unprocessed ones
   feed_interpret_seconds: 120 # per-tick LLM budget; a backlog drains over later ticks
+  slow_tick_seconds: 60       # a slower tick logs one INFO line: duration, items, decisions
 
 # The replay fill model is pessimistic relative to paper: a buy crosses the ask
 # plus slippage, a sell hits the bid minus slippage, and every order pays a fee.

@@ -35,6 +35,17 @@ agent context, config snapshots, or logs.
 
 ## Stop
 
+- Find the live runtime process by command line, never by a remembered PID
+  (PIDs change every restart; the end-of-day close-out job must do the same):
+
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File scripts/runtime_pids.ps1
+  # prints <pid><TAB><commandline> for every `-m moomoo_bot.runtime` process
+  ```
+
+  It matches the literal module argument (not a free-text like), so a wrapper or
+  Task Scheduler action that merely mentions the module never matches itself.
+  Stop with `Stop-Process -Id <pid>` from that output.
 - `Ctrl+C` — clean shutdown; the loop closes the broker session and the store.
 - `kill -9` — safe by design: the lock releases, and the next start reconciles
   intents against broker open orders/positions before anything may submit.

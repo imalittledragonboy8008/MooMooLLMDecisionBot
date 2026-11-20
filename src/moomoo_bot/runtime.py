@@ -228,7 +228,10 @@ class Runtime:
         self.feeds = FeedRunner(
             store, build_connectors(cfg, secrets or Secrets()) if connectors is None
             else connectors, now=now,
-            max_item_age_seconds=float(cfg.get("feeds.max_item_age_seconds", 604800)))
+            max_item_age_seconds=float(cfg.get("feeds.max_item_age_seconds", 604800)),
+            retry_attempts=int(cfg.get("feeds.retry_attempts", 2)),
+            retry_backoff_seconds=cfg.get("feeds.retry_backoff_seconds", [2, 8]),
+            failure_warn_threshold=int(cfg.get("feeds.failure_warn_threshold", 3)))
         self.worker = InterpretationWorker(cfg, self.client, store, http_get=http_get,
                                            now=now, laya=self.laya)
         self.daily = FeatureEngine(cfg, self.calendar, store, now=now)
@@ -381,7 +384,13 @@ class Runtime:
         # freshest items whenever one poll ingests more than the limit.
         pending = [rec for rec in self.store.query(type="feed_item", limit=10000)
                    if self.store.latest("extraction", subject=rec.id) is None]
-        pending.sort(key=lambda rec: rec.effective_at, reverse=True)
+        # Held + ranked/discovered names first, newest-first inside each class:
+        # a 1,700-item backlog must never delay the news of a name a tick can
+        # trade. Both existing limits (scan window, LLM seconds) are unchanged.
+        tracked = set(self.tickers)
+        pending.sort(key=lambda rec: (
+            bool(tracked.intersection(rec.payload.get("tickers") or [])),
+            rec.effective_at), reverse=True)
         candidates = pending[:limit]
         # A backlog of old news can otherwise hold one synced tick for many
         # minutes (LLM calls), delaying risk exits and every later broker write.
@@ -560,6 +569,7 @@ class Runtime:
         return handled
 
     def tick(self, *, now: datetime | None = None) -> dict[str, Any]:
+        started = time.monotonic()
         now = now or self._now()
         report: dict[str, Any] = {"as_of": to_utc_iso(now)}
         report["operator_commands"] = self.poll_operator_commands()
@@ -596,6 +606,15 @@ class Runtime:
         report["moo_exits"] = self.execution.submit_moo_exits()
         report["digest"] = self.maybe_emit_digest(now=now)
         report["liveness_alert"] = self.controls.check_liveness()
+        elapsed = time.monotonic() - started
+        slow_after = float(self.config.get("runtime.slow_tick_seconds", 60))
+        if elapsed >= slow_after:
+            # one INFO line per slow tick: where the wall time went, and whether
+            # decisions actually completed while it went there
+            decisions = len(self.store.query(type="decision", since=now, limit=1000))
+            log.info("slow tick %.0fs (threshold %.0fs): interpreted %d feed item(s), "
+                     "%d decision(s) completed", elapsed, slow_after,
+                     (report.get("feeds") or {}).get("interpreted", 0), decisions)
         return report
 
     def _feed_due(self, now: datetime) -> bool:

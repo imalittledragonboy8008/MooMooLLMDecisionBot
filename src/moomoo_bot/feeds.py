@@ -10,12 +10,13 @@ import hashlib
 import json
 import logging
 import re
+import time
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from typing import Callable
 
 from .clock import now_utc, parse_utc, to_utc_iso
 from .config import ConfigSnapshot, Secrets
@@ -31,6 +32,15 @@ def default_http_get(url: str, headers: dict[str, str] | None = None) -> bytes:
         "User-Agent": "moomoo-bot/0.1 (paper-trading research)", **(headers or {})})
     with urllib.request.urlopen(req, timeout=15) as resp:
         return resp.read()
+
+
+def retryable_http_error(exc: Exception) -> bool:
+    """429 and 5xx are transient. Any other 4xx (and non-HTTP faults) is not
+    retried inside a poll: one sick feed must never stall the tick."""
+    code = getattr(exc, "code", None)
+    if code is None:
+        code = getattr(exc, "status", None)
+    return isinstance(code, int) and (code == 429 or 500 <= code <= 599)
 
 
 @dataclass(frozen=True)
@@ -331,21 +341,51 @@ def build_connectors(config: ConfigSnapshot, secrets: Secrets, *,
 
 
 class FeedRunner:
-    """Polls enabled connectors, dedupes, appends to the store, tracks health."""
+    """Polls enabled connectors, dedupes, appends to the store, tracks health.
+
+    A poll retries 429/5xx a bounded number of times with a small backoff; the
+    retries stay inside the tick's feed phase, so a sick feed costs seconds, not
+    minutes. Consecutive failures are counted per feed and reported once at the
+    threshold (and once on recovery) instead of one silent log line per poll.
+    """
 
     def __init__(self, store: EvidenceStore, connectors: dict[str, object], *,
                  now: Callable[[], datetime] = now_utc,
-                 max_item_age_seconds: float | None = None):
+                 max_item_age_seconds: float | None = None,
+                 retry_attempts: int = 0,
+                 retry_backoff_seconds: Sequence[float] = (),
+                 failure_warn_threshold: int = 3,
+                 sleep: Callable[[float], None] = time.sleep):
         self._store = store
         self._connectors = connectors
         self._now = now
         # Google News RSS serves evergreen quote pages years old; without a
         # cutoff a first poll buries fresh items under ancient ones for hours.
         self._max_age = max_item_age_seconds
+        self._retry_attempts = max(0, int(retry_attempts))
+        self._backoff = [float(s) for s in retry_backoff_seconds]
+        self._warn_after = int(failure_warn_threshold)
+        self._sleep = sleep
         self.health: dict[str, dict] = {
-            name: {"items": 0, "duplicates": 0, "errors": 0, "stale": 0, "last_success": None}
+            name: {"items": 0, "duplicates": 0, "errors": 0, "stale": 0,
+                   "consecutive_errors": 0, "last_error": None, "last_success": None}
             for name in connectors
         }
+
+    def _fetch(self, name: str, connector) -> list:
+        attempts = self._retry_attempts + 1
+        for attempt in range(1, attempts + 1):
+            try:
+                return connector.fetch()
+            except Exception as exc:
+                if attempt >= attempts or not retryable_http_error(exc):
+                    raise
+                delay = self._backoff[min(attempt, len(self._backoff)) - 1] \
+                    if self._backoff else 0.0
+                log.warning("feed %s attempt %d/%d failed (%s) — retrying in %.1fs",
+                            name, attempt, attempts, exc, delay)
+                self._sleep(delay)
+        raise AssertionError("unreachable")
 
     def poll_once(self) -> int:
         appended = 0
@@ -354,11 +394,22 @@ class FeedRunner:
         for name, connector in self._connectors.items():
             health = self.health[name]
             try:
-                items = connector.fetch()
+                items = self._fetch(name, connector)
             except Exception as exc:
                 health["errors"] += 1
+                health["consecutive_errors"] += 1
+                health["last_error"] = str(exc)
+                if self._warn_after > 0 and health["consecutive_errors"] == self._warn_after:
+                    log.warning("feed %s failed %d consecutive polls (last error: %s) — "
+                                "other feeds unaffected", name,
+                                health["consecutive_errors"], exc)
                 log.error("feed %s failed: %s — other feeds unaffected", name, exc)
                 continue
+            if health["consecutive_errors"]:
+                log.info("feed %s recovered after %d consecutive failure(s)",
+                         name, health["consecutive_errors"])
+            health["consecutive_errors"] = 0
+            health["last_error"] = None
             health["last_success"] = to_utc_iso(self._now())
             for item in items:
                 try:

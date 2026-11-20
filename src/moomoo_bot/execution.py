@@ -362,6 +362,9 @@ class ExecutionEngine:
             return "no_quantity"
         attempt = self._next_attempt(did)
         coid = derive_client_order_id(did, attempt)
+        # The write-ahead intent is flushed when this exit is actually submitted
+        # (submit_moo_exits → _place_order), so the placeholder carries no
+        # intent_id yet; it binds to the intent through client_order_id.
         oid = self._store.append(
             "order", {"client_order_id": coid, "decision_id": did, "ticker": ticker,
                       "side": "sell", "quantity": quantity, "order_type": "market",
@@ -438,21 +441,24 @@ class ExecutionEngine:
             reference_price=quote.price, expires_at=to_utc_iso(expires_at), attempt=attempt,
         )
         # write-ahead: flushed (synchronous=FULL) BEFORE any broker call (§10.1)
-        intent_id = self._store.append("order_intent", intent.to_payload(),
-                                       producer="execution", subject=coid,
-                                       recorded_at=self._now(),
-                                       links=[{"rel": "decision", "id": did}])
+        # The store row id and the payload's intent_id are DIFFERENT values: the
+        # order must carry the uuid the intent payload carries, never the row id
+        # (a live run recorded row ids here, breaking order→intent traceability).
+        intent_row_id = self._store.append("order_intent", intent.to_payload(),
+                                           producer="execution", subject=coid,
+                                           recorded_at=self._now(),
+                                           links=[{"rel": "decision", "id": did}])
         if order_id is None:
             order_id = self._store.append(
                 "order", {"client_order_id": coid, "decision_id": did, "ticker": ticker,
                           "side": side, "quantity": quantity, "order_type": order_type,
-                          "limit_price": limit_price, "intent_id": intent_id,
+                          "limit_price": limit_price, "intent_id": intent.intent_id,
                           "initial_state": "created", "queued_moo": False,
                           "priority": item.get("priority")},
                 producer="execution", subject=coid, recorded_at=self._now(),
-                links=[{"rel": "decision", "id": did}, {"rel": "intent", "id": intent_id}])
+                links=[{"rel": "decision", "id": did}, {"rel": "intent", "id": intent_row_id}])
         self._transition(did,"submitted", actor="execution",
-                          reason=f"intent {intent_id} flushed, submitting attempt {attempt}")
+                          reason=f"intent {intent.intent_id} flushed, submitting attempt {attempt}")
         self._order_transition(order_id, "submitted", actor="execution",
                                reason="broker call starting")
         try:

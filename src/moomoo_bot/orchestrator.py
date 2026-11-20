@@ -143,6 +143,24 @@ def horizon_review_deadline(horizon: str, now: datetime,
     return now + timedelta(days=float(config.get("reviews.horizon_review.days", 3)))
 
 
+_HORIZON_DEFAULTS = {"hours": 4, "days": 3, "weeks": 14}
+
+
+def entry_review_deadline(horizon: str, now: datetime,
+                          config: ConfigSnapshot) -> datetime:
+    """Leaderboard-entry theses are re-checked no later than the configured
+    `entry_max` bucket — the shorter of the agent's horizon and that cap. In a
+    live run every entry thesis claimed 3–5 trading days, so the 4h re-check
+    never fired and an invalidated entry sat open for hours."""
+    deadline = horizon_review_deadline(horizon, now, config)
+    bucket = str(config.get("reviews.horizon_review.entry_max", "hours")).strip().lower()
+    if bucket not in _HORIZON_DEFAULTS:
+        bucket = "hours"
+    amount = float(config.get(f"reviews.horizon_review.{bucket}", _HORIZON_DEFAULTS[bucket]))
+    cap = now + timedelta(**{bucket: amount})
+    return cap if deadline is None else min(deadline, cap)
+
+
 class ThesisLog:
     """§11: append-only active/invalidated/superseded lifecycle. Invalidation
     records which condition fired + against which evidence; an invalidated
@@ -161,15 +179,21 @@ class ThesisLog:
         return None
 
     def record(self, payload: dict[str, Any], decision_id: str,
-               config: ConfigSnapshot) -> str:
+               config: ConfigSnapshot, *, entry: bool = False) -> str:
         ticker = payload["ticker"]
         prior = self.active(ticker)
-        deadline = horizon_review_deadline(payload.get("horizon", ""), self._now(), config)
+        horizon = payload.get("horizon", "")
+        if entry:
+            # a leaderboard entry is a momentum bet: re-check it on the short
+            # bucket, never on the multi-day horizon the agent claimed
+            deadline = entry_review_deadline(horizon, self._now(), config)
+        else:
+            deadline = horizon_review_deadline(horizon, self._now(), config)
         thesis = Thesis(
             ticker=ticker, thesis_text=payload["thesis"], assumptions=[],
             supporting_evidence_ids=list(payload.get("thesis_evidence_ids", [])),
             invalidation_conditions=[payload["invalidation"]], status="active",
-            horizon=payload.get("horizon", ""),
+            horizon=horizon,
             review_by=to_utc_iso(deadline) if deadline else None,
         )
         return self._store.append(
@@ -232,6 +256,9 @@ class Orchestrator:
         self._builder = ContextBuilder(store, portfolio, now=now)
         self._thesis = ThesisLog(store, portfolio, now=now)
         self._reviews_fired: set[tuple[str, str]] = set()
+        # invalidations seen during a cycle: the follow-up review is queued after
+        # cycle_done, when the running cycle no longer swallows the request
+        self._pending_reviews: set[str] = set()
         # shortcut: cooldown memory resets on restart; one extra research pass per ticker
         self._research_seen: dict[str, tuple[datetime, frozenset[str]]] = {}
 
@@ -267,6 +294,20 @@ class Orchestrator:
                 except ValueError:
                     # run directly (not dequeued through this engine): nothing to clear
                     log.debug("cycle %s was not in flight — no cycle_done needed", cycle.cycle_id)
+            self._flush_pending_reviews()
+
+    def _flush_pending_reviews(self) -> None:
+        """An invalidated-but-open thesis earns exactly one fresh review of its
+        ticker. Requesting it mid-cycle would be merged into the running cycle
+        and dropped by cycle_done (no new inputs), so it is requested here."""
+        for ticker in sorted(self._pending_reviews):
+            log.warning("thesis for %s is invalidated while its position is open — "
+                        "requesting one review cycle", ticker)
+            if self._triggers is not None:
+                self._triggers.request_cycle(
+                    ticker, {"kind": "scheduled_review", "reason": "invalidated_but_open",
+                             "requested_utc": to_utc_iso(self._now())})
+        self._pending_reviews.clear()
 
     def _run(self, cycle: CycleInput) -> None:
         config = self._current_config()
@@ -453,8 +494,18 @@ class Orchestrator:
         action = payload.get("action")
         if action in ("hold", "no-action"):
             if action == "hold" and self._current_weight(cyc.ticker) > 0:
-                # an explicit hold renews the thesis with a fresh horizon
-                self._thesis.record(payload, cyc.decision_id, cyc.config)
+                if self._hold_renews_invalid_thesis(cyc, payload):
+                    # an explicit hold renews the thesis with a fresh horizon
+                    self._thesis.record(payload, cyc.decision_id, cyc.config,
+                                        entry=cyc.entry_anchor is not None)
+                else:
+                    # never a silent resurrection: citing nothing new cannot
+                    # revive an invalidated thesis, and no exit is forced either
+                    log.warning(
+                        "hold on %s does NOT renew the thesis: it was invalidated and "
+                        "this hold cites no evidence recorded after the invalidation — "
+                        "thesis stays invalid, open position untouched (review flagged)",
+                        cyc.ticker)
             self._transition(cyc, "abandoned", actor="orchestrator",
                              reason=f"{action}: no exposure change")
             return
@@ -473,7 +524,8 @@ class Orchestrator:
         if not self._transition(cyc, "approved", actor="orchestrator",
                                 reason="approved for execution"):
             return
-        self._thesis.record(payload, cyc.decision_id, cyc.config)
+        self._thesis.record(payload, cyc.decision_id, cyc.config,
+                            entry=cyc.entry_anchor is not None)
         # §13: risk-reducing exits must not be blocked by an entries pause
         priority = "entry" if action == "buy" else "risk"
         self._execution.queue_decision(cyc.decision_id, priority=priority)
@@ -652,6 +704,20 @@ class Orchestrator:
         pos = next((p for p in snap.positions if p.ticker == ticker), None)
         return pos.market_val / snap.account.equity if pos else 0.0
 
+    def _hold_renews_invalid_thesis(self, cyc: _Cycle, payload: dict) -> bool:
+        """A hold revives an invalidated thesis only by citing evidence recorded
+        after the invalidation; any other thesis state may be renewed freely."""
+        latest = self._store.latest("thesis", subject=cyc.ticker)
+        if latest is None or latest.payload.get("status") != "invalidated":
+            return True
+        ids = list(payload.get("thesis_evidence_ids") or []) + list(
+            payload.get("cited_evidence_ids") or [])
+        for iid in ids:
+            rec = self._store.get(iid)
+            if rec is not None and rec.recorded_at > latest.recorded_at:
+                return True
+        return False
+
     def _is_large(self, raw: dict, config: ConfigSnapshot) -> bool:
         # "large" is the exposure CHANGE (≥ half the max position), so a full
         # de-risking sell to 0 counts, not only a large destination weight
@@ -685,6 +751,7 @@ class Orchestrator:
         # 2-per-bar cap bounds the cost, and a delay can miss the move
         if any(t.get("kind") in RISK_REDUCING_KINDS
                or t.get("kind") in ("horizon_review", "leaderboard_entry")
+               or t.get("reason") == "invalidated_but_open"
                for t in cycle.triggers):
             return None
         last = self._research_seen.get(cycle.ticker)
@@ -738,8 +805,12 @@ class Orchestrator:
         for iid in cycle.interpretation_ids:
             rec = self._store.get(iid)
             if rec is not None and rec.payload.get("thesis_impact") == "contradicts":
-                self._thesis.invalidate(ticker, "contradicting interpretation",
-                                        [iid])
+                tid = self._thesis.invalidate(ticker, "contradicting interpretation",
+                                              [iid])
+                if tid is not None and self._current_weight(ticker) > 0:
+                    # flagged invalidated_but_open: a flag alone left the position
+                    # sitting on a dead thesis, so ask for one review (S9)
+                    self._pending_reviews.add(ticker)
                 break  # one invalidation per cycle; review fires via S9
 
     # -- scheduled reviews (§11/§15) --------------------------------------------------

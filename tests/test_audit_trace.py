@@ -36,10 +36,50 @@ def chain(st, cfg, *, ticker="NVDA", source_item="real"):
         producer="orchestrator", subject=did)
     for state in ("validated", "risk_checked", "approved"):
         append_transition(st, did, state, actor="test", reason="ok")
+    # shaped exactly as execution writes it: the order carries the intent's uuid
+    st.append("order_intent", {"intent_id": f"intent-{did[:8]}", "decision_id": did,
+                               "ticker": ticker, "side": "buy", "quantity": 10.0,
+                               "order_type": "market", "limit_price": None,
+                               "client_order_id": "c1", "portfolio_state_version": 1,
+                               "reference_price": 100.0, "expires_at": "2026-11-16T15:30:00Z",
+                               "attempt": 1},
+              producer="execution", subject="c1")
     st.append("order", {"client_order_id": "c1", "decision_id": did, "ticker": ticker,
-                        "side": "buy", "quantity": 10.0},
-              producer="execution", subject=did)
+                        "side": "buy", "quantity": 10.0, "intent_id": f"intent-{did[:8]}"},
+              producer="execution", subject="c1")
     return did, interp_id
+
+
+def test_order_intent_id_matches_the_intent_payload():
+    st = store()
+    chain(st, config_with())
+    results = audit.audit_orders(st)
+    intent = st.query(type="order_intent")[0]
+    assert results[0]["intent_id"] == intent.payload["intent_id"]
+    assert results[0]["intent_id"] != intent.id  # row id is a different value
+    assert results[0]["problems"] == []
+    st.close()
+
+
+def test_intent_id_mismatch_is_reported():
+    st = store()
+    cfg = config_with()
+    did, _ = chain(st, cfg)
+    coid = "moo-mismatch"
+    intent_row = st.append("order_intent", {
+        "intent_id": "uuid-abc", "decision_id": did, "ticker": "NVDA", "side": "buy",
+        "quantity": 1.0, "order_type": "market", "limit_price": None,
+        "client_order_id": coid, "portfolio_state_version": 1, "reference_price": 100.0,
+        "expires_at": "2026-11-16T15:30:00Z", "attempt": 1},
+        producer="execution", subject=coid)
+    st.append("order", {"client_order_id": coid, "decision_id": did, "ticker": "NVDA",
+                        "side": "buy", "quantity": 1.0, "intent_id": intent_row},
+              producer="execution", subject=coid)
+    results = audit.audit_orders(st)
+    bad = next(r for r in results if r["client_order_id"] == coid)
+    assert any("intent id mismatch" in p for p in bad["problems"])
+    assert any("uuid-abc" in p for p in bad["problems"])
+    st.close()
 
 
 def test_complete_chain_has_no_problems():

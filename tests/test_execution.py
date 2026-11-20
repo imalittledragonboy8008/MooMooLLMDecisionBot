@@ -96,9 +96,29 @@ def test_write_ahead_intent_then_fill(env):
     assert intent.payload["portfolio_state_version"] == portfolio.snapshot().state_version
     order = store.latest("order", subject=coid)
     assert {"rel": "intent", "id": intent.id} in order.links
+    # the order must carry the intent's OWN uuid, not the store row id (§10.1)
+    assert order.payload["intent_id"] == intent.payload["intent_id"]
+    assert order.payload["intent_id"] != intent.id
     assert current_state(store, did) == "filled"
     assert fake.submit_count == 1
     assert portfolio.refresh().positions[0].quantity == 10.0
+
+
+def test_consecutive_orders_each_reference_their_own_intent_uuid(env):
+    store, clock, config, fake, session, portfolio, engine, alerts = env
+    for ticker, ref in (("NVDA", 100.0), ("AMD", 120.0)):
+        did = make_approved(store, config, clock, ticker=ticker, ref=ref)
+        engine.queue_decision(did)
+        assert engine.drain() == ["filled"]
+        coid = derive_client_order_id(did, 1)
+        intent = store.latest("order_intent", subject=coid)
+        order = store.latest("order", subject=coid)
+        assert order.payload["intent_id"] == intent.payload["intent_id"]
+        assert order.payload["intent_id"] != intent.id
+    intents = store.query(type="order_intent")
+    orders = store.query(type="order")
+    assert len(intents) == len(orders) == 2
+    assert [o.payload["intent_id"] for o in orders] == [i.payload["intent_id"] for i in intents]
 
 
 def test_only_approved_may_create_orders(env):

@@ -36,6 +36,32 @@ def _check_evidence(store: EvidenceStore, eid: str) -> list[str]:
     return problems
 
 
+def _check_intent(store: EvidenceStore, order, coid: str | None) -> list[str]:
+    """An executed order must point at the write-ahead intent flushed for its
+    client_order_id. The intent payload's `intent_id` is its own uuid; the store
+    row id is a different value and must never be written in its place (a live
+    run did exactly that and nothing else caught it)."""
+    if not coid:
+        return ["order has no client_order_id"]
+    intents = [r for r in store.query(type="order_intent", subject=coid, limit=100)
+               if r.payload.get("client_order_id") == coid]
+    declared = order.payload.get("intent_id")
+    if declared:
+        if not intents:
+            return [f"order references intent {declared} but no order_intent exists for {coid}"]
+        uuids = {r.payload.get("intent_id") for r in intents}
+        if declared not in uuids:
+            return [f"intent id mismatch on {coid}: order.payload.intent_id={declared}, "
+                    f"order_intent.payload.intent_id={sorted(uuids)} "
+                    f"(store row ids are not intent ids)"]
+        return []
+    if intents and not order.payload.get("queued_moo"):
+        return [f"order does not reference its flushed intent for {coid}"]
+    # queued-MOO placeholders are created before their intent (flushed on
+    # submission) and bind to it through client_order_id; nothing to compare yet
+    return []
+
+
 def audit_orders(store: EvidenceStore, *, limit: int = 10000) -> list[dict]:
     results = []
     for order in store.query(type="order", limit=limit):
@@ -61,8 +87,10 @@ def audit_orders(store: EvidenceStore, *, limit: int = 10000) -> list[dict]:
                     problems.append("exposure change without citations")
                 for eid in cited:
                     problems.extend(_check_evidence(store, eid))
+        problems.extend(_check_intent(store, order, p.get("client_order_id")))
         results.append({"order_id": order.id, "client_order_id": p.get("client_order_id"),
-                        "ticker": p.get("ticker"), "decision_id": did, "problems": problems})
+                        "ticker": p.get("ticker"), "decision_id": did,
+                        "intent_id": p.get("intent_id"), "problems": problems})
     return results
 
 

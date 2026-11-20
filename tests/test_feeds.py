@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timedelta, timezone
+from urllib.error import HTTPError
 
 import pytest
 
@@ -427,3 +429,85 @@ def test_xhtml_block_elements_stay_separable():
 <updated>2026-11-16T19:00:00Z</updated></entry></feed>"""
     items = parse_feed(atom, now_utc())
     assert "Rate decision. Markets closed." in items[0]["text"]
+
+# -- bounded retry + consecutive-failure health (review item 4) -------------------
+
+
+class FlakyConnector:
+    """Raises the given errors in order, then returns whatever is left over."""
+
+    def __init__(self, errors, items=None):
+        self.errors = list(errors)
+        self.items = list(items or [])
+        self.calls = 0
+
+    def fetch(self):
+        self.calls += 1
+        if self.errors:
+            raise self.errors.pop(0)
+        return list(self.items)
+
+
+def http_error(code):
+    return HTTPError("https://feed.example/x", code, f"status {code}", None, None)
+
+
+def fresh_item(title="NVDA news"):
+    return FeedItem(source="flaky", tickers=["NVDA"], title=title, raw=title,
+                    event_type="news", is_official=False, effective_at=now_utc())
+
+
+def test_transient_5xx_is_retried_with_configured_backoff():
+    store = EvidenceStore()
+    sleeps: list[float] = []
+    conn = FlakyConnector([http_error(500), http_error(503)], [fresh_item()])
+    runner = FeedRunner(store, {"flaky": conn}, retry_attempts=2,
+                        retry_backoff_seconds=[2, 8], sleep=sleeps.append)
+    assert runner.poll_once() == 1
+    assert conn.calls == 3
+    assert sleeps == [2.0, 8.0]
+    assert runner.health["flaky"]["errors"] == 0  # the poll succeeded
+    assert runner.health["flaky"]["last_error"] is None
+
+
+def test_429_is_retried_but_other_4xx_is_not():
+    sleeps: list[float] = []
+    conn = FlakyConnector([http_error(429)] * 3)
+    runner = FeedRunner(EvidenceStore(), {"flaky": conn},
+                        retry_attempts=2, retry_backoff_seconds=[2, 8], sleep=sleeps.append)
+    assert runner.poll_once() == 0
+    assert conn.calls == 3
+    assert sleeps == [2.0, 8.0]  # two retries, then the third failure is final
+    assert runner.health["flaky"]["errors"] == 1
+
+    sleeps.clear()
+    conn = FlakyConnector([http_error(404)])
+    runner = FeedRunner(EvidenceStore(), {"flaky": conn},
+                        retry_attempts=2, retry_backoff_seconds=[2, 8], sleep=sleeps.append)
+    assert runner.poll_once() == 0
+    assert conn.calls == 1 and sleeps == []  # a bad URL is not transient
+    assert runner.health["flaky"]["errors"] == 1
+
+
+def test_consecutive_failures_warn_once_at_threshold_and_info_on_recovery(caplog):
+    connect_error = OSError("feed down")
+    conn = FlakyConnector([connect_error, connect_error, connect_error, connect_error])
+    runner = FeedRunner(EvidenceStore(), {"flaky": conn}, retry_attempts=0,
+                        failure_warn_threshold=3, sleep=lambda _s: None)
+    with caplog.at_level(logging.INFO, logger="moomoo_bot.feeds"):
+        for _ in range(4):
+            runner.poll_once()
+        warns = [r for r in caplog.records
+                 if r.levelno == logging.WARNING and "consecutive polls" in r.getMessage()]
+        assert len(warns) == 1  # one WARNING at 3, not one per poll
+        assert "flaky" in warns[0].getMessage()
+        assert "feed down" in warns[0].getMessage()
+
+        caplog.clear()
+        conn.items = [fresh_item()]
+        assert runner.poll_once() == 1
+        assert runner.health["flaky"]["consecutive_errors"] == 0
+        assert runner.health["flaky"]["last_success"] is not None
+        recovered = [r for r in caplog.records
+                     if r.levelno == logging.INFO and "recovered after" in r.message]
+        assert len(recovered) == 1 and "4 consecutive" in recovered[0].getMessage()

@@ -9,6 +9,7 @@ run and the bar-replay harness drive.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from dataclasses import replace
 from datetime import timedelta, timezone
@@ -419,6 +420,38 @@ def test_feed_candidate_window_keeps_the_freshest_items(env):
     sources = [next(l["id"] for l in r.links if l["rel"] == "source") for r in interps]
     titles = {env.store.get(s).payload["title"] for s in sources}
     assert titles == {"NVDA item 0", "NVDA item 1", "NVDA item 2"}
+
+
+def test_tracked_ticker_news_wins_a_full_scan_window(env):
+    # a fresh item about a name this tick cannot trade must never crowd out a
+    # held/universe item: class first (tracked), newest-first only inside a class
+    untracked = replace(news_item(env.clock, ticker="TSLA", title="TSLA recall"),
+                        effective_at=env.clock())
+    tracked = replace(news_item(env.clock, title="NVDA earnings beat"),
+                      effective_at=env.clock() - timedelta(days=1))
+    rt = make_runtime(env, config=config_with(universe__tickers=TICKERS,
+                                              runtime__feed_scan_limit=1),
+                      connectors={"news": StubFeed([untracked, tracked])})
+    rt.start()
+    assert rt.poll_feeds()["processed"] == 1
+    interps = list(reversed(env.store.query(type="interpretation", limit=10)))
+    source = next(l["id"] for l in interps[0].links if l["rel"] == "source")
+    assert env.store.get(source).payload["title"] == "NVDA earnings beat"
+
+
+def test_slow_tick_logs_one_info_line_with_work_done(env, caplog):
+    rt = make_runtime(env, config=config_with(universe__tickers=TICKERS,
+                                              runtime__slow_tick_seconds=0),
+                      connectors={"news": StubFeed([news_item(env.clock)])})
+    rt.start()
+    with caplog.at_level(logging.INFO, logger="moomoo_bot.runtime"):
+        report = rt.tick()
+    slow = [r for r in caplog.records if "slow tick" in r.getMessage()]
+    assert len(slow) == 1  # one line per slow tick, not one per phase
+    message = slow[0].getMessage()
+    assert "threshold 0s" in message
+    assert f"interpreted {report['feeds']['interpreted']} feed item(s)" in message
+    assert "decision(s) completed" in message
 
 
 def test_agent_waits_keep_the_quote_snapshot_fresh(env):
