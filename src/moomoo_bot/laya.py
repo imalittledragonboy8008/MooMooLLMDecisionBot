@@ -33,10 +33,7 @@ class Laya:
         # short all-caps aliases are ticker symbols (MU, NVDA): case-sensitive
         # so prose like "the mu variant" doesn't match; name aliases stay insensitive
         self._entity_res: dict[str, list[tuple[str, re.Pattern]]] = {
-            ticker: [(alias, re.compile(
-                r"\b" + r"\s+".join(re.escape(w) for w in alias.split()) + r"\b",
-                0 if alias.isupper() and len(alias) <= 5 else re.IGNORECASE))
-                for alias in aliases]
+            ticker: [(alias, self._alias_re(alias)) for alias in aliases]
             for ticker, aliases in config.get("laya.entities", {}).items()
         }
         self._keyword_res: dict[str, list[tuple[str, re.Pattern]]] = {
@@ -46,6 +43,20 @@ class Laya:
         }
         self._high_reliability = set(config.get("laya.high_reliability_sources", []))
         self.escalation_hours = config.get("laya.laya_escalation_hours", 8)
+
+    @staticmethod
+    def _alias_re(alias: str) -> re.Pattern:
+        return re.compile(
+            r"\b" + r"\s+".join(re.escape(w) for w in alias.split()) + r"\b",
+            0 if alias.isupper() and len(alias) <= 5 else re.IGNORECASE)
+
+    def set_universe(self, tickers: list[str]) -> None:
+        """Cover discovery-added names with the symbol itself; configured
+        aliases keep priority. shortcut: single-letter symbols need a configured
+        alias (e.g. V: [Visa]) because a bare one-letter match is too noisy."""
+        for ticker in tickers:
+            if len(ticker) > 1:
+                self._entity_res.setdefault(ticker, [(ticker, self._alias_re(ticker))])
 
     # -- Job A: deterministic extraction + admission ---------------------------
 
@@ -106,6 +117,14 @@ class Laya:
         p = rec.payload
         text = str(p.get("normalized") or p.get("text", ""))
         extraction = self.extract(str(p.get("title", "")), text)
+        # For news the connector already attributed the item (per-ticker query,
+        # article symbols): that tag is the deterministic entity match, so an
+        # ETF story saying "Dow" instead of "DIA" still clears the gate. Filing
+        # full text stays judged on its own, or a bad fetch could not be rejected.
+        if p.get("event_type") == "news":
+            tagged = set(p.get("tickers") or []) - set(extraction["entities"])
+            if tagged:
+                extraction["entities"] = sorted(set(extraction["entities"]) | tagged)
         admitted, reason = self.admit(p, extraction)
         hints = None
         if admitted:

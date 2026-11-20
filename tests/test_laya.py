@@ -288,3 +288,25 @@ def test_quote_records_do_not_count_as_feed_activity(laya, config):
     assert laya.coverage_warnings(store, tickers, health) == []
     _append_item(store, *CORPUS[0][:2], CORPUS[0][2])  # real feed activity, no admissions
     assert laya.coverage_warnings(store, tickers, health) == tickers
+
+def test_set_universe_admits_discovered_names_and_keeps_aliases(laya):
+    laya.set_universe(["DIA", "V"])
+    ok = laya.extract("DIA rallies", "DIA rose 1% after the Fed cut interest rates.")
+    assert ok["entities"] == ["DIA"]
+    assert laya.admit({"source": "news"}, ok)[0] is True
+    # configured aliases are never replaced by the bare symbol
+    assert laya.extract("", "Advanced Micro Devices unveils a chip")["entities"] == ["AMD"]
+    # a bare one-letter symbol would match "V-shaped" prose, so it is not seeded
+    assert laya.extract("", "The V-shaped recovery continues.")["entities"] == []
+
+
+def test_connector_tag_satisfies_entity_match_but_keyword_still_gates(laya):
+    store = EvidenceStore()
+    rid = _append_item(store, "Indexes mixed",
+                       "The Dow added 200 points as earnings season began.",
+                       "news", tickers=["DIA"])
+    admitted = store.get(laya.process(store, store.get(rid))).payload
+    assert admitted["admitted"] is True and admitted["tickers"] == ["DIA"]
+    quiet = _append_item(store, "Indexes mixed", "The Dow added 200 points.",
+                         "news", tickers=["DIA"])
+    assert store.get(laya.process(store, store.get(quiet))).payload["admitted"] is False

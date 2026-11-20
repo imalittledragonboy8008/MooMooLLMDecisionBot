@@ -216,6 +216,7 @@ class Runtime:
                                client=self.client, trigger_engine=self.triggers,
                                now=now, alert=self._alert)
         self.laya = laya or Laya(cfg)
+        self.laya.set_universe(self.tickers)
         self.news = NewsVelocity(store, cfg, now=now, risk_sink=self.risk)
         self.features = IntradayFeatures(cfg, self.recorder, now=now)
         self.correlation = CorrelationEngine(store, cfg, self.baskets, self.recorder, now=now)
@@ -230,10 +231,12 @@ class Runtime:
             control_state=ControlState(), trigger_engine=self.triggers,
             notifier=self.notifier, now=now)
         self.control_state = self.controls.control_state
-        self.feeds = FeedRunner(
-            store, build_connectors(cfg, secrets or Secrets()) if connectors is None
-            else connectors, now=now,
-            max_item_age_seconds=float(cfg.get("feeds.max_item_age_seconds", 604800)))
+        self._secrets = secrets or Secrets()
+        self._connectors_injected = connectors is not None
+        self.feeds = (FeedRunner(store, connectors, now=now,
+                                 max_item_age_seconds=float(
+                                     cfg.get("feeds.max_item_age_seconds", 604800)))
+                      if connectors is not None else self._build_feeds())
         self.worker = InterpretationWorker(cfg, self.client, store, http_get=http_get,
                                            now=now, laya=self.laya)
         self.daily = FeatureEngine(cfg, self.calendar, store, now=now)
@@ -241,8 +244,17 @@ class Runtime:
         self.started = False
         self._last_bar: datetime | None = None
         self._last_feed_poll: datetime | None = None
+        self._coverage_at: datetime | None = None
         self._gap_day: date | None = None
         self._feature_day: date | None = None
+
+    def _build_feeds(self) -> FeedRunner:
+        return FeedRunner(
+            self.store, build_connectors(self.config, self._secrets,
+                                         tickers=self.tickers),
+            now=self._now,
+            max_item_age_seconds=float(
+                self.config.get("feeds.max_item_age_seconds", 604800)))
 
     # -- lifecycle ---------------------------------------------------------------
 
@@ -284,6 +296,9 @@ class Runtime:
         added = sorted(set(desired) - set(self.tickers))
         self.tickers = desired
         self.portfolio.set_tickers(desired)
+        self.laya.set_universe(desired)
+        if not self._connectors_injected:
+            self.feeds = self._build_feeds()
         log.info("universe adopted: %s names (+%s)", len(desired), ",".join(added) or "none")
         return added
 
@@ -634,6 +649,13 @@ class Runtime:
             self._last_bar = boundary
         if self._feed_due(now):
             report["feeds"] = self.poll_feeds(now=now)
+        if (self._coverage_at is None
+                or (now - self._coverage_at).total_seconds() >= 3600):
+            self._coverage_at = now
+            coverage = self.laya.coverage_warnings(
+                self.store, self.tickers, self.feeds.health, now=now)
+            if coverage:
+                report["coverage_warnings"] = coverage
         self.triggers.poll()
         report["reviews"] = self.orchestrator.scheduled_reviews_due()
         report["horizon_reviews"] = self.orchestrator.horizon_reviews_due()

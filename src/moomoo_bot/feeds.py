@@ -290,8 +290,12 @@ class XConnector:
 
 
 def build_connectors(config: ConfigSnapshot, secrets: Secrets, *,
+                     tickers: list[str] | None = None,
                      http_get: HttpGet = default_http_get) -> dict[str, object]:
-    tickers = config.get("universe.tickers", [])
+    # Discovery grows the baskets daily; feeds must cover every tradeable name,
+    # not only the seed research universe, or ranked names can never be researched.
+    if tickers is None:
+        tickers = list(config.get("universe.tickers", []))
     feeds = config.get("feeds", {})
     connectors: dict[str, object] = {}
     if feeds.get("sec_filings", False):

@@ -457,6 +457,21 @@ def test_runtime_polls_every_ranked_name_not_just_the_research_universe(env):
     assert set(snap.instruments) == set(TICKERS)
 
 
+def test_feeds_and_gate_cover_names_outside_the_seed_universe(tmp_path, env):
+    path = tmp_path / "baskets.yaml"
+    path.write_text(yaml.safe_dump({
+        "baskets": {"broad_etf": {"tickers": ["SPY", "DIA"]},
+                    "high_vol": {"tickers": ["NVDA", "AMD"]}},
+    }), encoding="utf-8")
+    rt = Runtime(env.store, env.config, env.session, calendar=CALENDAR,
+                 baskets=BasketManager(path), client=env.client, now=env.clock,
+                 alert=env.alerts.append, http_get=lambda *a, **k: b"")
+    assert "DIA" not in env.config.get("universe.tickers")  # seed universe is narrow
+    assert "DIA" in rt.tickers
+    assert "DIA" in rt.feeds._connectors["news"]._tickers
+    assert rt.laya.extract("", "DIA earnings beat revenue estimates.")["entities"] == ["DIA"]
+
+
 # -- gates still bind in the live wiring -----------------------------------------
 
 
@@ -815,6 +830,8 @@ def test_discovery_rewrites_baskets_and_adopts_names(env):
     assert list(baskets["broad_etf"]) == ["SPY"]        # fixed basket untouched
     assert {"AAPL", "XYZ"} <= set(rt.tickers)            # hot-adopted this tick
     assert {"AAPL", "XYZ"} <= set(rt.portfolio._tickers)
+    # the admission gate follows the adopted universe, not the seed list
+    assert rt.laya.extract("", "AAPL earnings beat revenue")["entities"] == ["AAPL"]
     assert env.store.latest("discovery_snapshot", DAY.date().isoformat()) is not None
     assert any("Daily stock scan for 2026-11-16" in m for m in rt.notifier.sent)
     assert rt.maybe_discover(now=env.clock()) is None    # once per trading day

@@ -427,3 +427,10 @@ def test_xhtml_block_elements_stay_separable():
 <updated>2026-11-16T19:00:00Z</updated></entry></feed>"""
     items = parse_feed(atom, now_utc())
     assert "Rate decision. Markets closed." in items[0]["text"]
+
+def test_connectors_cover_the_effective_universe_not_the_seed(tmp_path):
+    cfg = make_config()  # seed universe is only NVDA
+    connectors = build_connectors(cfg, Secrets(tmp_path / "none.yaml"),
+                                  tickers=["NVDA", "DIA", "PANW"], http_get=router())
+    assert connectors["news"]._tickers == ["NVDA", "DIA", "PANW"]
+    assert connectors["sec_filing"]._tickers == ["NVDA", "DIA", "PANW"]
