@@ -175,6 +175,8 @@ laya:
     GOOGL: [GOOGL, GOOG, Google, Alphabet]
     MU: [MU, Micron]
     TSLA: [TSLA, Tesla]
+    V: [Visa]                           # one-letter symbols skip the auto-seeded
+                                        # alias: a bare V matches "V-shaped" prose
   category_keywords:
     earnings: [earnings, revenue, EPS, "quarterly results", beat, miss]
     guidance: [guidance, outlook, forecast, raises, lowers, withdraws]
