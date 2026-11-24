@@ -474,9 +474,31 @@ agents:                               # IDs/versions are public metadata; creden
   critic: {scope: exposure_changing, agent_id: agent_00vvwnln8bh8gdus8m3o, agent_version: 1,
            model: efficient, prompt_version: v1, revise_min_severity: 0.6}
   interpretation: {agent_id: agent_00vvwnk0jpm9snri5qf4, agent_version: 1, model: efficient, prompt_version: v1}
+  # Offline dream reviewer: report-only; never injected into trading or prompts.
+  dream_reviewer: {enabled: true, agent_id: agent_00wdpnpuom4g0qa4m5g3, agent_version: 1, model: dfmodel, prompt_version: dream-review-v1}
 
 store:
   path: data/evidence.sqlite3
+
+# Offline report-only dream review: one automatic pass per ET day in the
+# pre-open window, plus the manual CLI (scripts/dream.py). A run reviews
+# terminal decisions, stages notes as a new dream_memory version, and never
+# activates or injects them: this bot has no live injection path.
+dreaming:
+  auto:
+    enabled: true           # one pass/day; skipped while a staged version awaits approval
+    run_after_et: "08:00"
+  review:
+    max_cases: 40
+    per_ticker_cap: 3
+    batch_size: 8
+    max_evidence_per_case: 20
+    min_age_minutes: 240        # a decision must be closed this long before review
+    timeout_seconds: 240
+    prompt_version: dream-review-v1
+  memory:
+    max_notes: 12
+  report_dir: data/dreams
 
 # ---------------------------------------------------------------------------
 # Runtime + replay (plan P8). The loop cadence is not the bar clock: bar closes

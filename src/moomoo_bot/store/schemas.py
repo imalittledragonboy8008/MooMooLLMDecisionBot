@@ -40,6 +40,10 @@ RECORD_TYPES = (
     "digest",
     # additive (discovery): one whole-market screen per trading day
     "discovery_snapshot",
+    # additive (dreaming): offline report-only review runs and their versions
+    "dream_run",
+    "dream_proposal",
+    "dream_memory",
 )
 
 # -- decision state machine (§8.2, persisted names) ---------------------------

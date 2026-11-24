@@ -50,6 +50,9 @@ from .config import (
 from .correlation import CorrelationEngine, cluster_factors
 from .discovery import REWRITABLE, write_baskets
 from .discovery import select as select_universe
+from .dreaming import DreamService
+from .dreaming.memory import staged_version
+from .dreaming.service import DEFAULT_MIN_AGE_MINUTES
 from .execution import ExecutionEngine
 from .features import FeatureEngine, IntradayFeatures
 from .feeds import FeedRunner, build_connectors, default_http_get
@@ -71,6 +74,10 @@ from .validation import ProposalValidator
 log = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# one dream pass is up to 5 reviewer calls of 240s each; never start it closer
+# than this to the open so a slow pass cannot delay the first trading ticks
+DREAM_OPEN_MARGIN = timedelta(minutes=30)
 
 
 class InstanceLockError(RuntimeError):
@@ -191,6 +198,7 @@ class Runtime:
             if getattr(session, "screener_available", False) else None)
         self._discovery_day: date | None = None
         self._discovery_retry_at: datetime | None = None
+        self._dream_day: date | None = None
 
         self.portfolio = PortfolioState(
             session, store, tickers=self.tickers,
@@ -213,6 +221,7 @@ class Runtime:
                      "safety_critical": True}, lane="fast")
         self.client = client or QcaClient(UnconfiguredTransport(), BudgetLedger(cfg, now=now))
         self.client.keepalive = self._keep_quotes_fresh
+        self.dream = DreamService(self.store, cfg, self.client)
         self.risk = RiskEngine(store, cfg, self.portfolio, self.calendar, self.execution,
                                client=self.client, trigger_engine=self.triggers,
                                now=now, alert=self._alert)
@@ -388,6 +397,81 @@ class Runtime:
         log.info(message)
         self.notifier.notify(message, "control")
         return {**payload, "universe_added": added}
+
+    # -- passive dreaming ----------------------------------------------------------
+
+    def maybe_dream(self, *, now: datetime | None = None) -> dict[str, Any] | None:
+        """One report-only dream review per ET day, in the pre-open window.
+
+        Starts after `dreaming.auto.run_after_et` and at least 30 minutes before
+        the open, so a long reviewer call can never delay trading; any other
+        time of day is skipped. While a staged version awaits approval the run
+        is skipped (the memory chain allows one pending stage), and it resumes
+        in the same window if the approval lands before the open. The next run
+        starts `min_age_minutes` before the last run that reviewed cases,
+        covering decisions that were too fresh for it without re-reviewing its
+        set. A failed or empty day is not retried until the next window; notes
+        stay staged and inert either way.
+        """
+        cfg = self.config
+        if not (bool(cfg.get("dreaming.auto.enabled", False))
+                and bool(cfg.get("agents.dream_reviewer.enabled", False))):
+            return None
+        now = now or self._now()
+        et = to_et(now)
+        run_after = str(cfg.get("dreaming.auto.run_after_et", "08:00"))
+        try:
+            hour, minute = (int(part) for part in run_after.split(":", 1))
+        except ValueError:
+            hour, minute = 8, 0
+        if (et.hour, et.minute) < (hour, minute):
+            return None
+        open_dt = self.calendar.scheduled_session(et.date()).open_dt()
+        if open_dt is not None and open_dt - et < DREAM_OPEN_MARGIN:
+            return None
+        day = et.date()
+        runs = self.store.query(type="dream_run", limit=10)
+        if self._dream_day == day or (
+                runs and to_et(runs[0].recorded_at).date() == day):
+            return None
+        if staged_version(self.store) is not None:
+            return None
+        since = None
+        for run in runs:
+            reviewed = int((run.payload.get("counts") or {}).get("batches_ok") or 0)
+            if reviewed > 0:
+                # shortcut: a case in a partially failed batch is not retried;
+                # switch to seen-case filtering if that ever matters
+                min_age = int(cfg.get("dreaming.review.min_age_minutes",
+                                      DEFAULT_MIN_AGE_MINUTES))
+                since = run.recorded_at - timedelta(minutes=min_age)
+                break
+        self._dream_day = day
+        try:
+            result = self.dream.run(since=since, cutoff=now)
+        except Exception as exc:  # auxiliary: a failed dream must not end a tick
+            log.error("dream review failed", exc_info=True)
+            self._alert(f"Dream review failed: {exc}")
+            return {"error": str(exc)[:400]}
+        status = str(result.get("status"))
+        summary = {
+            "status": status,
+            "cases": len(result.get("case_ids") or []),
+            "report_path": result.get("report_path"),
+            "staged_version": result.get("staged_version"),
+        }
+        if status == "failed":
+            self._alert(f"Dream review failed: {result.get('errors')}")
+        elif status != "empty":
+            message = f"Dream review: {status} · {summary['cases']} case(s)"
+            if summary["staged_version"]:
+                message += (f" · staged memory v{summary['staged_version']} "
+                            f"(approve: python scripts/dream.py approve "
+                            f"{summary['staged_version']})")
+            if summary["report_path"]:
+                message += f" · report {summary['report_path']}"
+            self.notifier.notify(message, "control")
+        return summary
 
     # -- steps -------------------------------------------------------------------
 
@@ -709,6 +793,7 @@ class Runtime:
         report["moo_exits"] = self.execution.submit_moo_exits()
         report["digest"] = self.maybe_emit_digest(now=now)
         report["liveness_alert"] = self.controls.check_liveness()
+        report["dream"] = self.maybe_dream(now=now)
         return report
 
     def _feed_due(self, now: datetime) -> bool:

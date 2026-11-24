@@ -922,6 +922,73 @@ def test_discovery_keeps_the_universe_when_the_screen_is_too_thin(env):
     assert any("Daily stock scan failed" in a for a in env.alerts)
 
 
+# -- passive dreaming ---------------------------------------------------------------
+
+
+class StubDream:
+    def __init__(self):
+        self.calls: list[dict] = []
+
+    def run(self, **kwargs):
+        self.calls.append(kwargs)
+        return {"status": "no_changes", "case_ids": ["d1"],
+                "report_path": "data/dreams/x.md", "staged_version": None}
+
+
+def test_dream_runs_once_per_et_day_only_before_the_open(env):
+    cfg = config_with(universe__tickers=TICKERS, dreaming__auto__enabled=True,
+                      agents__dream_reviewer__enabled=True)
+    rt = make_runtime(env, config=cfg)
+    rt.dream = StubDream()
+    monday = DAY                                   # 2026-11-16, normal session
+    assert rt.maybe_dream(now=monday.replace(hour=7, minute=59)) is None
+    assert rt.maybe_dream(now=monday.replace(hour=9, minute=5)) is None  # <30m to open
+    assert rt.maybe_dream(now=monday.replace(hour=10, minute=0)) is None  # in session
+    out = rt.maybe_dream(now=monday.replace(hour=8, minute=0))
+    assert out["status"] == "no_changes" and out["cases"] == 1
+    assert rt.dream.calls == [{"since": None,
+                               "cutoff": monday.replace(hour=8, minute=0)}]
+    assert rt.maybe_dream(now=monday.replace(hour=8, minute=30)) is None  # once per day
+
+    # a restart the same day still skips: the audit record is the guard
+    env.store.append("dream_run", {"status": "no_changes",
+                                   "counts": {"batches_ok": 1}},
+                     producer="dreaming",
+                     recorded_at=monday.replace(hour=8, minute=20))
+    restarted = make_runtime(env, config=cfg)
+    restarted.dream = StubDream()
+    assert restarted.maybe_dream(now=monday.replace(hour=8, minute=40)) is None
+    assert restarted.dream.calls == []
+
+    # next day resumes min_age before the last successful run, so nothing is
+    # reviewed twice and nothing is lost to the maturity gap
+    tuesday = monday + timedelta(days=1)
+    assert restarted.maybe_dream(now=tuesday.replace(hour=8, minute=0))["status"] \
+        == "no_changes"
+    assert restarted.dream.calls == [{
+        "since": monday.replace(hour=8, minute=20) - timedelta(minutes=240),
+        "cutoff": tuesday.replace(hour=8, minute=0)}]
+
+    # a staged version awaiting approval pauses runs; approving resumes the
+    # same window (only one stage may be pending at a time)
+    env.store.append("dream_memory", {"version": 1, "status": "staged", "notes": []},
+                     producer="dreaming", subject="memory",
+                     recorded_at=tuesday.replace(hour=8, minute=10))
+    wednesday = tuesday + timedelta(days=1)
+    waiting = make_runtime(env, config=cfg)
+    waiting.dream = StubDream()
+    assert waiting.maybe_dream(now=wednesday.replace(hour=8, minute=0)) is None
+    assert waiting.dream.calls == []
+    env.store.append("dream_memory", {"version": 2, "status": "active", "notes": []},
+                     producer="dreaming", subject="memory",
+                     recorded_at=wednesday.replace(hour=8, minute=5))
+    assert waiting.maybe_dream(now=wednesday.replace(hour=8, minute=10))["status"] \
+        == "no_changes"
+    assert waiting.dream.calls == [{
+        "since": monday.replace(hour=8, minute=20) - timedelta(minutes=240),
+        "cutoff": wednesday.replace(hour=8, minute=10)}]
+
+
 def test_build_live_wires_the_configured_rate_limits(tmp_path, monkeypatch):
     import moomoo_bot.runtime as runtime_mod
 
