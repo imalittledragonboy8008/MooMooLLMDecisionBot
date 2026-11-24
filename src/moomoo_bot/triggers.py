@@ -394,6 +394,13 @@ class TriggerEngine:
             log.warning("cancel_queued dropped %d buffered trigger(s)", buffered)
         return {"cycles": cycles, "buffered": buffered}
 
+    def pending_tickers(self, kinds: set[str]) -> set[str]:
+        """Read-only: tickers whose queued or in-flight cycle carries any of
+        these trigger kinds."""
+        cycles = [*self._queued.items(), *self._running.items()]
+        return {ticker for ticker, cycle in cycles
+                if any(t.get("kind") in kinds for t in cycle["triggers"])}
+
     def request_cycle(self, ticker: str, trigger: dict[str, Any], *,
                       lane: str = "slow") -> None:
         """S12 scheduled reviews / S13 portfolio-manager request a cycle through

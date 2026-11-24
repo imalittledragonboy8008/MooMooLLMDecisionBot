@@ -17,9 +17,10 @@ from moomoo_bot.clock import ET, parse_utc
 from moomoo_bot.config import ConfigSnapshot
 from moomoo_bot.execution import ExecutionEngine, PRIORITY_RANK
 from moomoo_bot.interpret import AgentError, BudgetLedger, QcaClient
-from moomoo_bot.orchestrator import Orchestrator, horizon_review_deadline
+from moomoo_bot.orchestrator import (Orchestrator, entry_review_deadline,
+                                     horizon_review_deadline)
 from moomoo_bot.portfolio import PortfolioState
-from moomoo_bot.store.decision_log import append_transition, current_state
+from moomoo_bot.store.decision_log import append_transition, create_decision, current_state
 from moomoo_bot.store.schemas import TERMINAL_DECISION_STATES, SchemaError
 from moomoo_bot.store.store import EvidenceStore
 from moomoo_bot.triggers import CycleInput, TriggerEngine
@@ -350,9 +351,75 @@ def test_horizon_review_deadline_buckets(env):
     now = e["clock"]()
     assert horizon_review_deadline("a few hours", now, config) == now + timedelta(hours=4)
     assert horizon_review_deadline("2-5 trading days", now, config) == now + timedelta(days=3)
-    assert horizon_review_deadline("weeks", now, config) == now + timedelta(days=14)
+    # weeks are weeks now, then clamped to the short-contest max_days
+    assert horizon_review_deadline("weeks", now, config) == now + timedelta(days=4)
     assert horizon_review_deadline("sometime", now, config) == now + timedelta(days=3)
     assert horizon_review_deadline("", now, config) is None
+
+
+def test_horizon_deadline_clamped_by_max_days_and_contest_end(env):
+    now = env["clock"]()
+    capped = make_config(**{"reviews.horizon_review": {
+        "hours": 4, "days": 9, "weeks": 6, "max_days": 2}})
+    assert horizon_review_deadline("weeks", now, capped) == now + timedelta(days=2)
+    assert horizon_review_deadline("9 days", now, capped) == now + timedelta(days=2)
+    ended = make_config(**{"contest.end_et": "2026-11-17T16:00"})
+    assert horizon_review_deadline("2-5 trading days", now, ended) == \
+        datetime(2026, 11, 17, 16, 0, tzinfo=ET)
+    assert horizon_review_deadline("a few hours", now, ended) == \
+        now + timedelta(hours=4)  # earlier than contest end: untouched
+
+
+def test_entry_review_deadline_takes_the_shorter_of_horizon_and_cap(env):
+    now = env["clock"]()
+    config = make_config()
+    assert entry_review_deadline("weeks", now, config) == now + timedelta(hours=4)
+    assert entry_review_deadline("a few hours", now, config) == now + timedelta(hours=4)
+    assert entry_review_deadline("", now, config) == now + timedelta(hours=4)
+    daily = make_config(**{"reviews.horizon_review": {"entry_max": "days"}})
+    assert entry_review_deadline("a few hours", now, daily) == now + timedelta(hours=4)
+    assert entry_review_deadline("sometime", now, daily) == now + timedelta(days=3)
+
+
+def test_entry_thesis_review_deadline_is_clamped_to_entry_max(env):
+    e = env
+    now = e["clock"]()
+    cycle = CycleInput(cycle_id="c-entry", ticker="NVDA", lane="fast",
+                       interpretation_ids=[e["iid"]], source_item_ids=[e["sid"]],
+                       triggers=[{"kind": "leaderboard_entry", "rank": 1}])
+    e["orch"].run(cycle)
+    thesis = e["store"].latest("thesis", subject="NVDA")
+    assert thesis.payload["horizon"] == "weeks"  # the agent's own words are kept
+    # ... but an entry is re-checked on the short bucket, not days out
+    assert parse_utc(thesis.payload["review_by"]) == now + timedelta(hours=4)
+
+
+def test_entry_thesis_records_the_sizing_atr(env):
+    e = env
+    cycle = CycleInput(cycle_id="c-atr", ticker="NVDA", lane="fast",
+                       interpretation_ids=[e["iid"]], source_item_ids=[e["sid"]],
+                       triggers=[{"kind": "leaderboard_entry", "rank": 1, "atr": 2.4}])
+    e["orch"].run(cycle)
+    thesis = e["store"].latest("thesis", subject="NVDA")
+    assert thesis.payload["entry_atr"] == pytest.approx(2.4)
+
+
+def test_renewal_keeps_the_first_entry_atr(env):
+    e = env
+    first = CycleInput(cycle_id="c-atr-1", ticker="NVDA", lane="fast",
+                       interpretation_ids=[e["iid"]], source_item_ids=[e["sid"]],
+                       triggers=[{"kind": "leaderboard_entry", "rank": 1, "atr": 2.4}])
+    e["orch"].run(first)
+    seed_position(e)
+    e["transport"].prop = proposal(e["iid"], action="hold", target=0.10, horizon="days")
+    renew = CycleInput(cycle_id="c-atr-2", ticker="NVDA", lane="fast",
+                       interpretation_ids=[e["iid"]], source_item_ids=[e["sid"]],
+                       triggers=[{"kind": "leaderboard_entry", "rank": 1, "atr": 5.0}])
+    e["orch"].run(renew)
+    thesis = e["store"].latest("thesis", subject="NVDA")
+    # the anchor survives a renewal with a new row: the volatility the entry was
+    # sized against does not drift with each bar
+    assert thesis.payload["entry_atr"] == pytest.approx(2.4)
 
 
 def test_thesis_stores_horizon_review_deadline(env):
@@ -360,7 +427,7 @@ def test_thesis_stores_horizon_review_deadline(env):
     e["orch"].run(e["cycle"])
     thesis = e["store"].latest("thesis", subject="NVDA")
     assert thesis.payload["horizon"] == "weeks"
-    assert parse_utc(thesis.payload["review_by"]) == e["clock"]() + timedelta(days=14)
+    assert parse_utc(thesis.payload["review_by"]) == e["clock"]() + timedelta(days=4)
 
 
 def test_horizon_review_fires_once_and_hold_renews(env):
@@ -374,12 +441,25 @@ def test_horizon_review_fires_once_and_hold_renews(env):
     assert e["orch"].horizon_reviews_due() == []  # one review per thesis
     cycle = e["triggers"].dequeue()
     assert cycle is not None and cycle.triggers[0]["kind"] == "horizon_review"
+    assert cycle.triggers[0]["safety_critical"] is True  # governor may not skip it
     e["transport"].prop = proposal(e["iid"], action="hold", target=0.10, horizon="days")
     e["orch"].run(cycle)  # an explicit hold renews the thesis deadline
     renewed = e["store"].latest("thesis", subject="NVDA")
     assert renewed.payload["status"] == "active"
     assert renewed.payload["horizon"] == "days"
     assert parse_utc(renewed.payload["review_by"]) == e["clock"]() + timedelta(days=3)
+
+
+def test_horizon_review_fires_lead_minutes_early(env):
+    e = env
+    seed_position(e)
+    e["orch"].run(e["cycle"])
+    review_by = parse_utc(e["store"].latest("thesis", subject="NVDA").payload["review_by"])
+    e["clock"].t = review_by - timedelta(minutes=31)
+    assert e["orch"].horizon_reviews_due() == []
+    e["clock"].t = review_by - timedelta(minutes=30)
+    # the review must be able to renew before the mechanical time stop's grace
+    assert [d["ticker"] for d in e["orch"].horizon_reviews_due()] == ["NVDA"]
 
 
 def test_horizon_review_bypasses_research_cooldown(env):
@@ -390,6 +470,74 @@ def test_horizon_review_bypasses_research_cooldown(env):
                        interpretation_ids=[], source_item_ids=[],
                        triggers=[{"kind": "horizon_review"}])
     assert e["orch"]._cooldown_reason(cycle, now, 900.0, False) is None
+
+
+def _abandon_horizon_cycle(e, ticker="NVDA", proposal_record=False):
+    """Simulate the governor's abandon of the review cycle (no proposal), or a
+    completed hold (proposal present)."""
+    thesis = e["store"].latest("thesis", subject=ticker)
+    did = create_decision(e["store"], producer="orchestrator",
+                          trigger={"lane": "slow", "cycle_id": "c-hz",
+                                   "triggers": [{"kind": "horizon_review",
+                                                 "thesis_id": thesis.id}]},
+                          config_snapshot=e["config"].as_dict(),
+                          evidence_ids=[], ticker=ticker, recorded_at=e["clock"]())
+    if proposal_record:
+        e["store"].append("proposal", {"action": "hold", "ticker": ticker,
+                                       "target_weight": 0.10, "thesis": "t",
+                                       "thesis_evidence_ids": [], "invalidation": "i",
+                                       "horizon": "days", "confidence": 0.7,
+                                       "cited_evidence_ids": [], "reference_price": 100.0},
+                          producer="orchestrator", subject=did)
+    append_transition(e["store"], did, "abandoned", actor="orchestrator",
+                      reason="governor or agent no-action", recorded_at=e["clock"]())
+    return did
+
+
+def test_abandoned_horizon_review_is_retried(env):
+    e = env
+    seed_position(e)
+    e["orch"].run(e["cycle"])
+    review_by = parse_utc(e["store"].latest("thesis", subject="NVDA").payload["review_by"])
+    e["clock"].t = review_by + timedelta(seconds=1)
+    assert [d["ticker"] for d in e["orch"].horizon_reviews_due()] == ["NVDA"]
+    first = e["triggers"].dequeue()
+    e["triggers"].cycle_done(first.cycle_id)
+    _abandon_horizon_cycle(e)  # governor abandon: no proposal record
+    e["clock"].advance(60)
+    assert [d["ticker"] for d in e["orch"].horizon_reviews_due()] == ["NVDA"]
+    cycle = e["triggers"].dequeue()
+    assert cycle is not None and cycle.triggers[0]["safety_critical"] is True
+
+
+def test_answered_horizon_review_is_not_retried(env):
+    e = env
+    seed_position(e)
+    e["orch"].run(e["cycle"])
+    review_by = parse_utc(e["store"].latest("thesis", subject="NVDA").payload["review_by"])
+    e["clock"].t = review_by + timedelta(seconds=1)
+    assert [d["ticker"] for d in e["orch"].horizon_reviews_due()] == ["NVDA"]
+    first = e["triggers"].dequeue()
+    e["triggers"].cycle_done(first.cycle_id)
+    _abandon_horizon_cycle(e, proposal_record=True)  # hold/no-action was answered
+    e["clock"].advance(60)
+    assert e["orch"].horizon_reviews_due() == []
+
+
+def test_horizon_retry_is_bounded(env):
+    e = env
+    seed_position(e)
+    e["orch"].run(e["cycle"])
+    review_by = parse_utc(e["store"].latest("thesis", subject="NVDA").payload["review_by"])
+    e["clock"].t = review_by + timedelta(seconds=1)
+    for _ in range(3):  # max_retries defaults to 3 requests per thesis
+        assert [d["ticker"] for d in e["orch"].horizon_reviews_due()] == ["NVDA"]
+        cyc = e["triggers"].dequeue()
+        e["triggers"].cycle_done(cyc.cycle_id)
+        _abandon_horizon_cycle(e)
+        e["clock"].advance(60)
+    assert e["orch"].horizon_reviews_due() == []
+    assert e["triggers"].dequeue() is None
 
 
 def test_revision_failure_abandons_from_criticized(env):
@@ -803,6 +951,40 @@ def test_context_supplies_feature_record_id(env):
     context = e["orch"]._builder.build(e["cycle"], e["config"])
     assert context["features_id"] == fid
     assert context["features"]["momentum"] == 0.3
+
+
+def test_exit_context_reaches_positions_and_the_critic(env):
+    e = env
+    now = e["clock"]()
+    fill_at = datetime(2026, 11, 16, 9, 30, tzinfo=ET)
+    seed_position(e)
+    oid = e["store"].append("order", {"client_order_id": "seed-NVDA",
+                                      "decision_id": "seed", "ticker": "NVDA",
+                                      "side": "buy", "quantity": 5.0,
+                                      "order_type": "market", "initial_state": "accepted",
+                                      "queued_moo": False, "priority": "entry"},
+                            producer="execution", subject="seed-NVDA", recorded_at=fill_at)
+    e["store"].append("order_transition", {"from_state": "accepted", "to_state": "filled",
+                                           "actor": "broker", "reason": "test"},
+                      producer="execution", subject=oid, recorded_at=fill_at)
+    e["store"].append("leaderboard_snapshot", {"ticker": "NVDA",
+                                               "basket": "low_vol",
+                                               "as_of": fill_at.isoformat(),
+                                               "detail": {"features": {"atr": 2.0}}},
+                      producer="ranking", subject="NVDA", recorded_at=now)
+    e["fake"].set_price("NVDA", 102.0)
+    e["portfolio"].refresh()
+    context = e["orch"]._builder.build(e["cycle"], e["config"])
+    pos = context["portfolio"]["positions"][0]
+    assert pos["pnl_atr"] == pytest.approx(1.0)  # (102 - 100) / 2.0
+    assert pos["bars_held"] == 2  # 09:30 -> 10:00 regular-session bars
+    assert pos["stop_distance"] == pytest.approx((102.0 - 95.0) / 102.0)
+    assert pos["pnl_pct_equity"] == pytest.approx(
+        10.0 / context["portfolio"]["equity"])
+    # the critic must see the same enriched position facts as the proposer
+    e["orch"].run(e["cycle"])
+    critic = [c for role, task, c in e["transport"].contexts if task == "critique"]
+    assert critic and critic[0]["portfolio"]["positions"][0]["pnl_atr"] == pytest.approx(1.0)
 
 
 def test_agent_identity_metadata_logged(env):

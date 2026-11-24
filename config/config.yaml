@@ -50,6 +50,15 @@ competition:
   min_market_cap: 500000000            # exclude companies below $500m (ETFs: fund size)
   instrument_stale_seconds: 3600       # missing or stale instrument metadata fails closed
 
+contest:
+  # Operator-supplied wall clock for the scored contest window. end_et is an ET
+  # ISO datetime ("2026-11-28T16:00") or null; when set, horizon-review
+  # deadlines never run past it and the gated end-of-contest flatten can be
+  # enabled. auto_flatten stays off until end_et is filled in.
+  end_et: null
+  flatten_lead_minutes: 15             # flatten this long before end_et
+  auto_flatten: false
+
 trading:
   long_only: true
   order_types: [market, marketable_limit]
@@ -107,6 +116,12 @@ risk:
   risk_escalation_windows: 3
   risk_escalation_delta: 0.2
   risk_reduce_fraction: 0.5
+  reduce_dust_to_close: true          # a reduce rounding to 0 shares closes instead
+  mechanical_exits:                   # entry-anchored ATR stop + time stop
+    enabled: true                     # operator-enabled 2026-11-23 (contest book)
+    atr_multiple: 2.5
+    time_stop: true                   # close once review_by + grace has passed unanswered
+    time_stop_grace_minutes: 10
   risk_action_cooldown_minutes: 30
   max_auto_actions_per_day: 6
   max_auto_closes_per_day: 3
@@ -265,7 +280,16 @@ reviews:
   horizon_review:
     hours: 4                    # "hours" / intraday / current cycle
     days: 3                     # "days", or any horizon text that does not parse
-    weeks: 14                   # "weeks" / months
+    weeks: 2                    # "weeks" / months
+    # Short-term contest: no thesis may sit unreviewed past this many calendar
+    # days, whatever horizon the agent claimed.
+    max_days: 4
+    # Leaderboard-entry theses are momentum bets: their review deadline is the
+    # shorter of the horizon above and this bucket (hours|days|weeks).
+    entry_max: hours
+    # Fire the review this many minutes before review_by so its cycle can
+    # renew or exit before the mechanical time stop's grace has run out.
+    lead_minutes: 30
 
 # ---------------------------------------------------------------------------
 # Leaderboard strategy (IMPLEMENTATION_PLAN P1–P8). Every number the strategy

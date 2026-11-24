@@ -563,6 +563,66 @@ def test_stale_sell_queues_moo_not_abandoned(env):
     assert current_state(store, did) == "filled"
 
 
+def test_second_exit_holds_while_a_sell_is_in_flight(env):
+    # G0: two exits for one ticker never place two orders; the loser waits
+    store, clock, config, fake, session, portfolio, engine, alerts = env
+    fake.submit_order(OrderRequest(ticker="NVDA", side="buy", quantity=5.0,
+                                   order_type="market", client_order_id="seed"))
+    clock.t = datetime(2026, 11, 16, 3, 0, tzinfo=ET)  # pre-market: exit queues MOO
+    portfolio.refresh()
+    first = engine.author_exit("NVDA", 5.0, priority="risk", reason="hard event")
+    second = engine.author_exit("NVDA", 2.0, priority="risk", reason="operator-ish exit")
+    assert engine.drain() == ["queued_moo", "awaiting_other_exit"]
+    sells = [r for r in store.query(type="order", limit=10000)
+             if r.payload["side"] == "sell"]
+    assert len(sells) == 1  # one effective sell order for the ticker
+    assert current_state(store, first) == "approved"
+    assert current_state(store, second) == "approved"  # held, never abandoned
+    clock.t = datetime(2026, 11, 16, 10, 0, tzinfo=ET)
+    portfolio.refresh()
+    assert engine.submit_moo_exits() == ["filled"]
+    assert portfolio.refresh().positions == ()
+    assert engine.drain() == ["no_position"]  # retry finds nothing left to sell
+    assert current_state(store, second) == "abandoned"
+
+
+def test_full_close_sells_the_whole_residual(env):
+    store, clock, config, fake, session, portfolio, engine, alerts = env
+    fake.submit_order(OrderRequest(ticker="NVDA", side="buy", quantity=5.0,
+                                   order_type="market", client_order_id="seed"))
+    portfolio.refresh()
+    did = engine.author_exit("NVDA", 2.0, priority="risk", reason="close",
+                             full_close=True)
+    assert engine.drain() == ["filled"]
+    intent = store.latest("order_intent", subject=derive_client_order_id(did, 1))
+    assert intent.payload["quantity"] == 5.0  # resized from live holdings, not 2
+    assert portfolio.refresh().positions == ()
+
+
+def test_held_exit_retries_after_the_other_sell_dies(env):
+    store, clock, config, fake, session, portfolio, engine, alerts = env
+    fake.submit_order(OrderRequest(ticker="NVDA", side="buy", quantity=5.0,
+                                   order_type="market", client_order_id="seed"))
+    portfolio.refresh()
+    other = create_decision(store, producer="o", trigger={"kind": "risk"},
+                            config_snapshot=config.as_dict(), evidence_ids=[],
+                            ticker="NVDA")
+    other_order = store.append("order", {"client_order_id": "other-sell",
+                                         "decision_id": other, "ticker": "NVDA",
+                                         "side": "sell", "quantity": 2.0,
+                                         "order_type": "marketable_limit",
+                                         "limit_price": 110.0,
+                                         "initial_state": "accepted",
+                                         "queued_moo": False, "priority": "risk"},
+                               producer="execution", subject="other-sell")
+    engine.author_exit("NVDA", 5.0, priority="risk", reason="residual")
+    assert engine.drain() == ["awaiting_other_exit"]
+    assert fake.submit_count == 1  # only the seed buy; no second sell
+    engine._order_transition(other_order, "cancelled", actor="broker", reason="test")
+    assert engine.drain() == ["filled"]
+    assert portfolio.refresh().positions == ()
+
+
 def _lose_gateway(fake):
     fake.drop_connection()
 

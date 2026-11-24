@@ -56,8 +56,9 @@ from .feeds import FeedRunner, build_connectors, default_http_get
 from .interpret import BudgetLedger, InterpretationWorker, QcaClient, UnconfiguredTransport
 from .laya import Laya
 from .measurement import VirtualBook, generate_digest, render_digest
+from .mechanical_exits import MechanicalExits
 from .operator import ControlState, OperatorControls, TelegramNotifier, TelegramTransport
-from .orchestrator import EntryPipeline, Orchestrator
+from .orchestrator import EntryPipeline, Orchestrator, contest_end
 from .portfolio import PortfolioState
 from .qca_transport import QcaTransport
 from .ranking import Leaderboard
@@ -219,6 +220,9 @@ class Runtime:
         self.laya.set_universe(self.tickers)
         self.news = NewsVelocity(store, cfg, now=now, risk_sink=self.risk)
         self.features = IntradayFeatures(cfg, self.recorder, now=now)
+        self.mechanical = MechanicalExits(store, cfg, self.portfolio, self.execution,
+                                          self.features, calendar=self.calendar,
+                                          now=now, alert=self._alert)
         self.correlation = CorrelationEngine(store, cfg, self.baskets, self.recorder, now=now)
         self.leaderboard = Leaderboard(store, cfg, self.baskets, self.recorder,
                                        self.features, self.news, now=now, alert=self._alert)
@@ -247,6 +251,8 @@ class Runtime:
         self._coverage_at: datetime | None = None
         self._gap_day: date | None = None
         self._feature_day: date | None = None
+        self._contest_flatten_day: date | None = None
+        self._contest_alert_day: date | None = None
 
     def _build_feeds(self) -> FeedRunner:
         return FeedRunner(
@@ -510,6 +516,40 @@ class Runtime:
             self.portfolio.refresh()  # quotes/state must not age out while cycles hold the tick
         return ran
 
+    def maybe_contest_flatten(self, *, now: datetime | None = None) -> dict[str, Any] | None:
+        """Contest-end flatten (P5): inside the last `flatten_lead_minutes` of the
+        scored window, sell everything and pause entries so a late cycle cannot
+        re-open a position. Gated by contest.auto_flatten; outside the regular
+        session (or with the gate off) it only alerts — nothing can fill before
+        scoring."""
+        end = contest_end(self.config)
+        if end is None:
+            return None
+        now = now or self._now()
+        lead = timedelta(minutes=float(
+            self.config.get("contest.flatten_lead_minutes", 15)))
+        if now < end - lead:
+            return None
+        day = to_et(now).date()
+        if self._contest_flatten_day == day:
+            return None
+        if not bool(self.config.get("contest.auto_flatten", False)):
+            if self._contest_alert_day != day:
+                self._contest_alert_day = day
+                self._alert(f"Contest ends {end.isoformat()} and contest.auto_flatten "
+                            "is off — flatten now, or enable it.")
+            return {"action": "alert", "reason": "auto_flatten off"}
+        if not self.calendar.is_regular_session(now):
+            if self._contest_alert_day != day:
+                self._contest_alert_day = day
+                self._alert(f"Contest ends {end.isoformat()} while the market is "
+                            "closed — nothing can fill before scoring, so the "
+                            "flatten is skipped.")
+            return {"action": "alert", "reason": "outside session"}
+        self._contest_flatten_day = day
+        result = self.controls.pause(variant="flatten", operator="contest_end")
+        return {"action": "flattened", **result}
+
     def maybe_emit_digest(self, *, now: datetime | None = None) -> str | None:
         """Weekly digest (§16.5): after the close on the configured weekday,
         written to a repo file and Telegram. The stored digest record makes it
@@ -659,8 +699,11 @@ class Runtime:
         self.triggers.poll()
         report["reviews"] = self.orchestrator.scheduled_reviews_due()
         report["horizon_reviews"] = self.orchestrator.horizon_reviews_due()
+        report["mechanical_exits"] = self.mechanical.evaluate(
+            skip_time_stop=self.triggers.pending_tickers({"horizon_review"}))
         report["risk"] = self.risk.evaluate()
         report["cycles"] = self.run_cycles()
+        report["contest_end"] = self.maybe_contest_flatten(now=now)
         report["orders"] = self.execution.drain()
         self.execution.poll_orders()
         report["moo_exits"] = self.execution.submit_moo_exits()

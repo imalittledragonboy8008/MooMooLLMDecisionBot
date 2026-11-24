@@ -294,7 +294,8 @@ def test_replay_entries_are_ranked_sized_and_inside_every_cap():
     assert all(t["target_weight"] <= 0.08 + 1e-9 for t in triggers)
     assert all(t["sizing"]["headrooms"]["single_name"] >= -1e-9 for t in triggers)
     for fill in report["fill_detail"]:
-        assert fill["side"] == "buy"
+        if fill["side"] != "buy":      # mechanical exits legitimately sell
+            continue
         assert fill["price"] > fill["reference_close"]  # crossed the spread
         decision = replay.store.get(fill["decision_id"])
         kinds = [t["kind"] for t in decision.payload["trigger"]["triggers"]]
@@ -341,6 +342,8 @@ def test_replay_without_news_ranks_on_bars_alone():
     assert report["decision_kinds"].get("interpretation", 0) == 0
     assert report["min_cash_pct"] >= 0.15
     for fill in report["fill_detail"]:
+        if fill["side"] != "buy":      # mechanical exits legitimately sell
+            continue
         decision = replay.store.get(fill["decision_id"])
         assert [t["kind"] for t in decision.payload["trigger"]["triggers"]] == \
             ["leaderboard_entry"]

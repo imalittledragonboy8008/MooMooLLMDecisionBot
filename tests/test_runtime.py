@@ -298,6 +298,13 @@ def test_tick_order_runs_risk_before_cycles_and_orders(env):
         return original_evaluate(*a, **kw)
 
     rt.risk.evaluate = evaluate
+    original_mechanical = rt.mechanical.evaluate
+
+    def mechanical(*a, **kw):
+        seen.append("mechanical")
+        return original_mechanical(*a, **kw)
+
+    rt.mechanical.evaluate = mechanical
     original_drain = rt.execution.drain
 
     def drain(*a, **kw):
@@ -306,6 +313,7 @@ def test_tick_order_runs_risk_before_cycles_and_orders(env):
 
     rt.execution.drain = drain
     rt.tick()
+    assert seen.index("mechanical") < seen.index("risk")
     assert seen.index("risk") < seen.index("orders")
     assert seen.index("bar_close") < seen.index("run_cycles")
     # feed interpretation blocks on LLM agents; bar writes must not queue behind it
@@ -807,6 +815,72 @@ def test_operator_kill_works_while_the_gateway_is_down(env):
     assert report["operator_commands"] == ["kill"]
     assert rt.control_state.killed
     assert report["state_fresh"] is False  # broker unreachable, command still landed
+
+
+# -- contest-end flatten (P5) -----------------------------------------------------
+
+
+def contest_runtime(env, **over):
+    over.setdefault("contest__end_et", "2026-11-16T10:40")
+    over.setdefault("contest__auto_flatten", True)
+    return make_runtime(env, config=config_with(universe__tickers=TICKERS, **over))
+
+
+def seed_shares(env, rt, ticker, qty):
+    env.fake.submit_order(OrderRequest(ticker=ticker, side="buy", quantity=qty,
+                                       order_type="market",
+                                       client_order_id=f"seed-{ticker}-{qty}"))
+    rt.portfolio.refresh()
+
+
+def test_contest_flatten_sells_everything_and_pauses_entries(env):
+    rt = contest_runtime(env)
+    rt.start()
+    seed_shares(env, rt, "NVDA", 50)
+    env.clock.advance(minutes=20)          # 10:20 — before the 10:25 lead window
+    assert rt.tick()["contest_end"] is None
+    env.clock.advance(minutes=5)           # 10:25 = contest end - 15 minutes
+    report = rt.tick()["contest_end"]
+    assert report["action"] == "flattened" and report["exited"]
+    assert rt.control_state.paused is True
+    assert env.fake.get_positions() == []
+    # entries stay blocked, and the window stays spent: no second flatten
+    entry = approved(env, "AMD", action="buy", target=0.05)
+    rt.execution.queue_decision(entry, priority="entry")
+    assert rt.execution.drain() == ["paused"]
+    env.clock.advance(minutes=1)
+    assert rt.tick()["contest_end"] is None
+
+
+def test_contest_flatten_outside_the_session_only_alerts(env):
+    rt = contest_runtime(env)
+    rt.start()
+    seed_shares(env, rt, "NVDA", 50)
+    env.clock.now = DAY.replace(hour=16, minute=30)   # after the close
+    out = rt.maybe_contest_flatten()
+    assert out["action"] == "alert" and out["reason"] == "outside session"
+    assert rt.control_state.paused is False
+    assert env.fake.get_positions()    # still held — nothing could fill
+    env.clock.advance(minutes=1)
+    assert rt.maybe_contest_flatten()["action"] == "alert"
+    assert len([a for a in env.alerts if "Contest ends" in a]) == 1  # once per day
+
+
+def test_contest_flatten_is_gated_by_auto_flatten(env):
+    rt = contest_runtime(env, contest__auto_flatten=False)
+    rt.start()
+    seed_shares(env, rt, "NVDA", 50)
+    env.clock.advance(minutes=30)          # 10:30, in session and inside the window
+    out = rt.maybe_contest_flatten()
+    assert out["action"] == "alert" and out["reason"] == "auto_flatten off"
+    assert rt.control_state.paused is False
+    assert env.fake.get_positions()
+    assert any("contest.auto_flatten is off" in a for a in env.alerts)
+
+
+def test_contest_flatten_needs_a_contest_end(env):
+    assert env.config.get("contest.end_et") is None
+    assert env.runtime.maybe_contest_flatten() is None
 
 
 # -- universe discovery -------------------------------------------------------------

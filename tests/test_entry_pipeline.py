@@ -315,6 +315,7 @@ def test_a_confirmed_leader_is_proposed_at_the_sized_weight(monkeypatch):
     assert trigger["band"] == "add"
     assert trigger["bar_end"] == to_utc_iso(NOW)
     assert trigger["sizing"]["base_weight"] == pytest.approx(0.04375)
+    assert trigger["atr"] == pytest.approx(4.0)  # the stop's entry anchor rides along
     cycles = queued(env)
     assert [c.ticker for c in cycles] == ["NVDA"]
     assert cycles[0].lane == "slow"

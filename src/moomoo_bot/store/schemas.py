@@ -278,6 +278,7 @@ class Thesis:
     invalidation_evidence_ids: list[str] = field(default_factory=list)
     horizon: str = ""                   # the agent's stated holding horizon
     review_by: str | None = None        # UTC ISO: when the horizon review is due
+    entry_atr: float | None = None      # ATR the entry was sized against
 
     def validate(self) -> None:
         _require(bool(self.ticker), "ticker required")

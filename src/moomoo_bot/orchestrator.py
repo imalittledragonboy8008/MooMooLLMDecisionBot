@@ -20,7 +20,7 @@ from typing import Any
 
 from .baskets import BasketManager, BasketSnapshot
 from .calendar import MarketCalendar, resolve_et_schedule
-from .clock import now_utc, parse_utc, to_et, to_utc_iso
+from .clock import ET, now_utc, parse_utc, to_et, to_utc_iso
 from .config import ConfigSnapshot
 from .correlation import latest_clusters, look_through_weights
 from .interpret import AgentError, QcaClient
@@ -77,15 +77,66 @@ class _Cycle:
     reference_price: float | None = None
 
 
+def positive_atr(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        return float(value)
+    return None
+
+
+def first_buy_fill(store: EvidenceStore, ticker: str) -> datetime | None:
+    """When the bot's first buy of the ticker filled. portfolio_facts has no
+    entry timestamp, so the order log is the only source."""
+    fills = []
+    for rec in store.query(type="order", limit=10000):
+        p = rec.payload
+        if p.get("ticker") != ticker or p.get("side") != "buy":
+            continue
+        for tr in store.query(type="order_transition", subject=rec.id, limit=1000):
+            if tr.payload.get("to_state") in ("filled", "partially_filled"):
+                fills.append(tr.recorded_at)
+    return min(fills) if fills else None
+
+
+def first_buy_order_at(store: EvidenceStore, ticker: str) -> datetime | None:
+    """Creation time of the first buy order (not the fill): entry anchors must
+    be read from data the bot saw before it committed to the trade."""
+    times = [rec.recorded_at for rec in store.query(type="order", limit=10000)
+             if rec.payload.get("ticker") == ticker and rec.payload.get("side") == "buy"]
+    return min(times) if times else None
+
+
+def session_bars_held(fill_at: datetime, now: datetime,
+                      calendar: MarketCalendar | None) -> int:
+    """Completed 15-min regular-session bars between the first buy fill and
+    now; calendar time would inflate overnight and weekend holds."""
+    minutes = 0.0
+    day = to_et(fill_at).date()
+    last = to_et(now).date()
+    while day <= last:
+        if calendar is not None:
+            session = calendar.session(day)
+            start, stop = session.open_dt(), session.close_dt()
+        else:
+            return int((now - fill_at).total_seconds() // 900)
+        if start is not None and stop is not None:
+            start, stop = max(fill_at, start), min(now, stop)
+            if stop > start:
+                minutes += (stop - start).total_seconds() / 60.0
+        day += timedelta(days=1)
+    return int(minutes // 15)
+
+
 class ContextBuilder:
     """§7/§12: evidence + interpretations + features + portfolio + prior thesis
     + current risk level, with the effective-config hash + values embedded.
     No credential or account identifier ever enters the context (§17.3)."""
 
     def __init__(self, store: EvidenceStore, portfolio: PortfolioState, *,
+                 calendar: MarketCalendar | None = None,
                  now: Callable[[], datetime] = now_utc):
         self._store = store
         self._portfolio = portfolio
+        self._calendar = calendar
         self._now = now
 
     def build(self, cycle: CycleInput, config: ConfigSnapshot) -> dict[str, Any]:
@@ -100,12 +151,14 @@ class ContextBuilder:
         rows = latest_rows(self._store, [ticker])
         portfolio_facts = None
         if snap is not None:
+            equity = snap.account.equity
             portfolio_facts = {
                 "as_of": snap.as_of.isoformat(), "state_version": snap.state_version,
-                "cash": snap.account.cash, "equity": snap.account.equity,
+                "cash": snap.account.cash, "equity": equity,
                 "market_val": snap.account.market_val,
                 "positions": [{"ticker": p.ticker, "quantity": p.quantity,
-                               "market_val": p.market_val, "avg_cost": p.avg_cost}
+                               "market_val": p.market_val, "avg_cost": p.avg_cost,
+                               **self._exit_context(p, snap, equity, config)}
                               for p in snap.positions],
                 "fresh": snap.is_fresh(self._now(), config.get("state.state_stale_seconds", 60)),
             }
@@ -127,20 +180,90 @@ class ContextBuilder:
                                   for k, v in scores.items()},
         }
 
+    def _exit_context(self, pos, snap, equity: float,
+                      config: ConfigSnapshot) -> dict[str, Any]:
+        """Exit-review facts for one held position: how deep the P&L is in
+        ATRs and equity, how long it has been held, and how far the last price
+        sits above the ATR stop. Missing inputs stay None, never guessed."""
+        quote = snap.quotes.get(pos.ticker)
+        price = quote.price if quote is not None else None
+        atr_value = self._latest_atr(pos.ticker)
+        out: dict[str, Any] = {
+            "pnl_pct_equity": ((pos.market_val - pos.quantity * pos.avg_cost) / equity
+                               if equity > 0 else None),
+            "pnl_atr": None, "stop_distance": None, "bars_held": None,
+        }
+        if atr_value is not None and price and price > 0:
+            out["pnl_atr"] = (price - pos.avg_cost) / atr_value
+            multiple = float(config.get("risk.mechanical_exits.atr_multiple", 2.5))
+            stop = pos.avg_cost - multiple * atr_value
+            out["stop_distance"] = (price - stop) / price
+        fill = first_buy_fill(self._store, pos.ticker)
+        if fill is not None:
+            out["bars_held"] = session_bars_held(fill, self._now(), self._calendar)
+        return out
+
+    def _latest_atr(self, ticker: str) -> float | None:
+        rec = self._store.latest("leaderboard_snapshot", subject=ticker)
+        value = ((rec.payload.get("detail") or {}).get("features") or {}).get("atr") \
+            if rec is not None else None
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            return float(value)
+        return None
+
+
+_HORIZON_DEFAULTS = {"hours": 4, "days": 3, "weeks": 2}
+
+
+def contest_end(config: ConfigSnapshot) -> datetime | None:
+    value = config.get("contest.end_et")
+    if not value:
+        return None
+    try:
+        end = datetime.fromisoformat(str(value).strip())
+    except ValueError:
+        log.warning("contest.end_et %r is not an ISO datetime — clamp skipped", value)
+        return None
+    return end.replace(tzinfo=ET) if end.tzinfo is None else end
+
 
 def horizon_review_deadline(horizon: str, now: datetime,
                             config: ConfigSnapshot) -> datetime | None:
     """Map the agent's free-text horizon onto a re-check deadline. Unparseable
-    text falls into the day bucket so no position escapes the check."""
+    text falls into the day bucket so no position escapes the check. Every
+    deadline is clamped to max_days (and contest end, when set): no thesis may
+    sit unreviewed for the whole short contest."""
     text = (horizon or "").strip().lower()
     if not text:
         return None
     if text in ("h", "hr", "hrs") or any(
             k in text for k in ("hour", "intraday", "session", "cycle")):
-        return now + timedelta(hours=float(config.get("reviews.horizon_review.hours", 4)))
-    if text in ("w", "wk", "wks") or "week" in text or "month" in text:
-        return now + timedelta(days=float(config.get("reviews.horizon_review.weeks", 14)))
-    return now + timedelta(days=float(config.get("reviews.horizon_review.days", 3)))
+        deadline = now + timedelta(hours=float(
+            config.get("reviews.horizon_review.hours", _HORIZON_DEFAULTS["hours"])))
+    elif text in ("w", "wk", "wks") or "week" in text or "month" in text:
+        deadline = now + timedelta(weeks=float(
+            config.get("reviews.horizon_review.weeks", _HORIZON_DEFAULTS["weeks"])))
+    else:
+        deadline = now + timedelta(days=float(
+            config.get("reviews.horizon_review.days", _HORIZON_DEFAULTS["days"])))
+    deadline = min(deadline, now + timedelta(days=float(
+        config.get("reviews.horizon_review.max_days", 4))))
+    end = contest_end(config)
+    return min(deadline, end) if end is not None else deadline
+
+
+def entry_review_deadline(horizon: str, now: datetime,
+                          config: ConfigSnapshot) -> datetime:
+    """A leaderboard entry is a momentum bet: re-check it no later than the
+    `entry_max` bucket, not on the multi-day horizon the agent claimed."""
+    deadline = horizon_review_deadline(horizon, now, config)
+    bucket = str(config.get("reviews.horizon_review.entry_max", "hours")).strip().lower()
+    if bucket not in _HORIZON_DEFAULTS:
+        bucket = "hours"
+    amount = float(config.get(f"reviews.horizon_review.{bucket}",
+                              _HORIZON_DEFAULTS[bucket]))
+    cap = now + timedelta(**{bucket: amount})
+    return cap if deadline is None else min(deadline, cap)
 
 
 class ThesisLog:
@@ -161,16 +284,27 @@ class ThesisLog:
         return None
 
     def record(self, payload: dict[str, Any], decision_id: str,
-               config: ConfigSnapshot) -> str:
+               config: ConfigSnapshot, *, entry: bool = False,
+               entry_atr: float | None = None) -> str:
         ticker = payload["ticker"]
         prior = self.active(ticker)
-        deadline = horizon_review_deadline(payload.get("horizon", ""), self._now(), config)
+        horizon = payload.get("horizon", "")
+        if entry:
+            deadline = entry_review_deadline(horizon, self._now(), config)
+        else:
+            deadline = horizon_review_deadline(horizon, self._now(), config)
+        # the first anchor survives renews and scale-ups: avg_cost moves, but
+        # the volatility the entry was sized against must not drift with the day
+        anchor = positive_atr(prior.payload.get("entry_atr") if prior else None)
+        if anchor is None:
+            anchor = positive_atr(entry_atr)
         thesis = Thesis(
             ticker=ticker, thesis_text=payload["thesis"], assumptions=[],
             supporting_evidence_ids=list(payload.get("thesis_evidence_ids", [])),
             invalidation_conditions=[payload["invalidation"]], status="active",
-            horizon=payload.get("horizon", ""),
+            horizon=horizon,
             review_by=to_utc_iso(deadline) if deadline else None,
+            entry_atr=anchor,
         )
         return self._store.append(
             "thesis", thesis.to_payload(), producer="orchestrator", subject=ticker,
@@ -191,6 +325,7 @@ class ThesisLog:
             invalidation_evidence_ids=evidence_ids,
             horizon=prior.payload.get("horizon", ""),
             review_by=prior.payload.get("review_by"),
+            entry_atr=prior.payload.get("entry_atr"),
         )
         tid = self._store.append(
             "thesis", thesis.to_payload(), producer="orchestrator", subject=ticker,
@@ -229,7 +364,7 @@ class Orchestrator:
         self._entry_gate = entry_gate
         self._now = now
         self._alert = alert
-        self._builder = ContextBuilder(store, portfolio, now=now)
+        self._builder = ContextBuilder(store, portfolio, calendar=calendar, now=now)
         self._thesis = ThesisLog(store, portfolio, now=now)
         self._reviews_fired: set[tuple[str, str]] = set()
         # shortcut: cooldown memory resets on restart; one extra research pass per ticker
@@ -454,7 +589,9 @@ class Orchestrator:
         if action in ("hold", "no-action"):
             if action == "hold" and self._current_weight(cyc.ticker) > 0:
                 # an explicit hold renews the thesis with a fresh horizon
-                self._thesis.record(payload, cyc.decision_id, cyc.config)
+                self._thesis.record(payload, cyc.decision_id, cyc.config,
+                                    entry=cyc.entry_anchor is not None,
+                                    entry_atr=(cyc.entry_anchor or {}).get("atr"))
             self._transition(cyc, "abandoned", actor="orchestrator",
                              reason=f"{action}: no exposure change")
             return
@@ -473,7 +610,9 @@ class Orchestrator:
         if not self._transition(cyc, "approved", actor="orchestrator",
                                 reason="approved for execution"):
             return
-        self._thesis.record(payload, cyc.decision_id, cyc.config)
+        self._thesis.record(payload, cyc.decision_id, cyc.config,
+                            entry=cyc.entry_anchor is not None,
+                            entry_atr=(cyc.entry_anchor or {}).get("atr"))
         # §13: risk-reducing exits must not be blocked by an entries pause
         priority = "entry" if action == "buy" else "risk"
         self._execution.queue_decision(cyc.decision_id, priority=priority)
@@ -814,20 +953,32 @@ class Orchestrator:
     def horizon_reviews_due(self) -> list[dict[str, Any]]:
         """One review per thesis once its stated horizon has run out: the agent
         must either exit/reduce or renew the thesis with a hold and a new
-        horizon — the deadline is never extended silently."""
+        horizon — the deadline is never extended silently. Fires
+        `lead_minutes` early so the review cycle wins its race against the
+        mechanical time stop, which only acts after a hard grace past
+        review_by. A request whose cycle was abandoned before producing a
+        proposal (cost governor, cooldown, validation) is retried, up to
+        max_retries requests per thesis."""
         now = self._now()
         if not self._calendar.is_trading_day(to_et(now).date()):
             return []
-        fired = {r.payload.get("thesis_id") for r in self._store.query(
-            type="thesis_update", limit=10000)
-            if r.payload.get("flag") == "horizon_review_requested"}
+        config = self._current_config()
+        max_attempts = int(config.get("reviews.horizon_review.max_retries", 3))
+        lead = timedelta(minutes=float(config.get("reviews.horizon_review.lead_minutes", 30)))
+        requests: dict[str, list] = {}
+        for rec in self._store.query(type="thesis_update", limit=10000):
+            if rec.payload.get("flag") == "horizon_review_requested":
+                requests.setdefault(rec.payload.get("thesis_id"), []).append(rec)
         due: list[dict[str, Any]] = []
         for ticker in self._held_tickers():
             thesis = self._thesis.active(ticker)
-            if thesis is None or thesis.id in fired:
+            if thesis is None:
+                continue
+            attempts = requests.get(thesis.id, [])
+            if attempts and not self._horizon_retry_due(thesis.id, attempts, max_attempts):
                 continue
             review_by = thesis.payload.get("review_by")
-            if not review_by or parse_utc(review_by) > now:
+            if not review_by or parse_utc(review_by) > now + lead:
                 continue
             self._store.append(
                 "thesis_update",
@@ -839,10 +990,35 @@ class Orchestrator:
                 self._triggers.request_cycle(
                     ticker, {"kind": "horizon_review", "thesis_id": thesis.id,
                              "horizon": thesis.payload.get("horizon"),
-                             "review_by": review_by})
+                             "review_by": review_by, "safety_critical": True})
             due.append({"ticker": ticker, "thesis_id": thesis.id,
                         "horizon": thesis.payload.get("horizon"), "review_by": review_by})
         return due
+
+    def _horizon_retry_due(self, thesis_id: str, attempts: list, max_attempts: int) -> bool:
+        """Retry only a request whose decision was abandoned WITHOUT a proposal
+        (governor/cooldown/validation abandon). A completed hold/no-action also
+        ends abandoned but appends a proposal — that review was answered."""
+        if len(attempts) >= max_attempts:
+            return False
+        decision = self._latest_review_decision(thesis_id, attempts[-1].recorded_at)
+        if decision is None:
+            return False  # request still queued/running — never double-fire
+        if current_state(self._store, decision.id) != "abandoned":
+            return False
+        return self._store.latest("proposal", subject=decision.id) is None
+
+    def _latest_review_decision(self, thesis_id: str, since: datetime):
+        found = None
+        for rec in self._store.query(type="decision", limit=10000):
+            if rec.recorded_at < since:
+                continue
+            triggers = (rec.payload.get("trigger") or {}).get("triggers") or []
+            if any(isinstance(t, dict) and t.get("kind") == "horizon_review"
+                   and t.get("thesis_id") == thesis_id for t in triggers):
+                if found is None or rec.recorded_at > found.recorded_at:
+                    found = rec
+        return found
 
     def _notify(self, message: str) -> None:
         log.info(message)
@@ -1047,7 +1223,7 @@ class EntryPipeline:
             trigger = {"kind": kind, "ticker": row.ticker, "basket": row.basket,
                        "bar_end": row.bar_end, "rank": row.rank, "percentile": row.percentile,
                        "band": band, "action": decision.action,
-                       "target_weight": decision.target_weight,
+                       "target_weight": decision.target_weight, "atr": context.atr,
                        "sizing": decision.as_dict(), "as_of": to_utc_iso(now)}
             self._triggers.request_cycle(row.ticker, trigger, lane="slow")
             fired.append(trigger)

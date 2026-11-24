@@ -361,6 +361,16 @@ def test_cycle_input_triggers_is_a_copy(env):
                for t in engine._running["NVDA"]["triggers"])
 
 
+def test_pending_tickers_sees_queued_and_running_kinds(env):
+    store, clock, engine = env
+    engine.request_cycle("NVDA", {"kind": "horizon_review", "thesis_id": "t1"})
+    engine.request_cycle("AMD", {"kind": "scheduled_review"})
+    assert engine.pending_tickers({"horizon_review"}) == {"NVDA"}
+    cycle = engine.dequeue()
+    assert cycle is not None
+    assert engine.pending_tickers({"horizon_review", "scheduled_review"}) == {"NVDA", "AMD"}
+
+
 def test_triggerless_cycle_is_dropped(env):
     store, clock, engine = env
     engine._queued["NVDA"] = {"cycle_id": "empty", "lane": "fast", "triggers": [],

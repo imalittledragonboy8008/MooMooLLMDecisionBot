@@ -105,12 +105,15 @@ class ExecutionEngine:
     # -- submission path -----------------------------------------------------------
 
     def queue_decision(self, decision_id: str, *, priority: str = "entry",
-                       side: str | None = None, quantity: float | None = None) -> None:
+                       side: str | None = None, quantity: float | None = None,
+                       full_close: bool = False) -> None:
         self._gate.enqueue({"decision_id": decision_id, "priority": priority,
-                            "side": side, "quantity": quantity}, priority)
+                            "side": side, "quantity": quantity,
+                            "full_close": full_close}, priority)
 
     def author_exit(self, ticker: str, quantity: float, *, priority: str,
-                    reason: str, producer: str = "risk_engine") -> str:
+                    reason: str, producer: str = "risk_engine",
+                    full_close: bool = False) -> str:
         """Deterministic exit (§9.4/§13): authored without agents, fast-tracked
         to approved — the only state from which an order may be created."""
         did = create_decision(self._store, producer=producer,
@@ -120,7 +123,8 @@ class ExecutionEngine:
         for state in ("validated", "risk_checked", "approved"):
             self._transition(did,state, actor=producer,
                               reason=f"deterministic exit: {reason}")
-        self.queue_decision(did, priority=priority, side="sell", quantity=quantity)
+        self.queue_decision(did, priority=priority, side="sell", quantity=quantity,
+                            full_close=full_close)
         return did
 
     def drain(self) -> list[str]:
@@ -196,6 +200,38 @@ class ExecutionEngine:
                    and rec.payload.get("side") == "sell"
                    and self._order_state(rec.id) not in TERMINAL_ORDER_STATES
                    for rec in self._store.query(type="order", limit=10000))
+
+    def _other_pending_exit(self, ticker: str, *, exclude_decision: str | None = None,
+                            exclude_order: str | None = None) -> bool:
+        """True when a DIFFERENT sell already owns this ticker. The caller's own
+        decision/order never counts, so a retry does not defer against itself."""
+        for moo in self._moo_queue:
+            if (moo["ticker"] == ticker and moo["decision_id"] != exclude_decision
+                    and moo["order_id"] != exclude_order):
+                return True
+        for rec in self._store.query(type="order", limit=10000):
+            p = rec.payload
+            if p.get("ticker") != ticker or p.get("side") != "sell":
+                continue
+            if rec.id == exclude_order or p.get("decision_id") == exclude_decision:
+                continue
+            if self._order_state(rec.id) not in TERMINAL_ORDER_STATES:
+                return True
+        return False
+
+    @staticmethod
+    def _held_quantity(snapshot, ticker: str) -> float:
+        if snapshot is None:
+            return 0.0
+        pos = next((p for p in snapshot.positions if p.ticker == ticker), None)
+        return float(pos.quantity) if pos is not None else 0.0
+
+    def _hold_exit(self, item: dict, reason: str) -> str:
+        # an approved exit is never abandoned just because another sell is live:
+        # it waits here and drain re-enqueues it once fresh (§9.4)
+        self._pending_exits.append(item)
+        log.info("exit %s held (%s)", item["decision_id"], reason)
+        return "awaiting_other_exit"
 
     def pending_exit_is_fragile(self, ticker: str) -> bool:
         """A resting marketable-limit or partial sell can be cancelled by engine
@@ -294,7 +330,17 @@ class ExecutionEngine:
                         ticker, proposal.payload["target_weight"], snapshot)
                     if order is not None:
                         side, quantity = order["side"], order["quantity"]
-            if side == "sell" and quantity and quantity > 0:
+            if side == "sell":
+                held = self._held_quantity(snapshot, ticker)
+                if held <= 0:
+                    self._abandon(did, "no position at submission")
+                    return "no_position"
+                if self._other_pending_exit(ticker, exclude_decision=did):
+                    return self._hold_exit(item, "another sell is in flight")
+                quantity = int(held if item.get("full_close") else min(quantity or held, held))
+                if quantity <= 0:
+                    self._abandon(did, "exit has no quantity to sell")
+                    return "no_quantity"
                 return self._queue_moo(did, ticker, quantity, item,
                                        reason="awaiting fresh data")
             self._pending_exits.append(item)
@@ -313,6 +359,17 @@ class ExecutionEngine:
                 self._abandon(did, "already at target weight — nothing to trade")
                 return "at_target"
             side, quantity = order["side"], order["quantity"]
+        if side == "sell":
+            held = self._held_quantity(snapshot, ticker)
+            if held <= 0:
+                self._abandon(did, "no position at submission")
+                return "no_position"
+            if self._other_pending_exit(ticker, exclude_decision=did):
+                return self._hold_exit(item, "another sell is in flight")
+            quantity = int(held if item.get("full_close") else min(quantity or held, held))
+            if quantity <= 0:
+                self._abandon(did, "exit has no quantity to sell")
+                return "no_quantity"
         reference = quote.price
         if proposal is not None and proposal.payload.get("reference_price"):
             reference = proposal.payload["reference_price"]
@@ -360,18 +417,22 @@ class ExecutionEngine:
         if quantity <= 0:
             self._abandon(did, f"exit queued without quantity: {reason}")
             return "no_quantity"
+        if self._other_pending_exit(ticker, exclude_decision=did):
+            return self._hold_exit(item, "another sell is in flight")
         attempt = self._next_attempt(did)
         coid = derive_client_order_id(did, attempt)
         oid = self._store.append(
             "order", {"client_order_id": coid, "decision_id": did, "ticker": ticker,
                       "side": "sell", "quantity": quantity, "order_type": "market",
                       "initial_state": "created", "queued_moo": True, "attempt": attempt,
+                      "full_close": bool(item.get("full_close")),
                       "priority": item.get("priority")},
             producer="execution", subject=coid, recorded_at=self._now(),
             links=[{"rel": "decision", "id": did}])
         self._moo_queue.append({"decision_id": did, "order_id": oid, "ticker": ticker,
                                 "quantity": quantity, "client_order_id": coid,
-                                "attempt": attempt, "item": item})
+                                "attempt": attempt, "full_close": bool(item.get("full_close")),
+                                "item": item})
         log.info("%s: %s sell %s queued market-on-open", reason, ticker, quantity)
         return "queued_moo"
 
@@ -391,16 +452,32 @@ class ExecutionEngine:
                 # only this stale item, never the rest of the exit queue (§14)
                 log.warning("dropping stale MOO exit for %s: decision %s is %s",
                             moo["ticker"], did, state)
-                self._moo_queue.pop(index)
+                self._drop_moo(moo, f"decision {did} is {state}")
                 continue
             snapshot = self._portfolio.snapshot()
             if snapshot is None or moo["ticker"] not in snapshot.quotes:
                 index += 1
                 continue
+            held = self._held_quantity(snapshot, moo["ticker"])
+            if held <= 0:
+                self._drop_moo(moo, "no position at the open")
+                self._abandon(did, "no position at MOO submission")
+                continue
+            if self._other_pending_exit(moo["ticker"], exclude_decision=did,
+                                        exclude_order=moo["order_id"]):
+                self._drop_moo(moo, "another sell is in flight")
+                self._hold_exit(moo["item"], "another sell is in flight")
+                continue
+            quantity = int(held if moo.get("full_close")
+                           else min(moo["quantity"] or held, held))
+            if quantity <= 0:
+                self._drop_moo(moo, "no quantity to sell")
+                self._abandon(did, "exit has no quantity to sell")
+                continue
             expires = self._decision_expires_at(did) or self._now()
             try:
                 outcome = self._place_order(
-                    did, moo["ticker"], "sell", moo["quantity"], snapshot, expires,
+                    did, moo["ticker"], "sell", quantity, snapshot, expires,
                     moo["item"], order_id=moo["order_id"], attempt=moo["attempt"])
             except Exception as exc:  # one bad item must not drop or trap the queue
                 log.error("MOO exit for %s failed (%s) — kept for retry",
@@ -413,6 +490,11 @@ class ExecutionEngine:
             outcomes.append(outcome)
             self._moo_queue.pop(index)  # remove only after the attempt completed
         return outcomes
+
+    def _drop_moo(self, moo: dict, reason: str) -> None:
+        self._moo_queue.remove(moo)
+        self._order_transition(moo["order_id"], "cancelled", actor="execution",
+                               reason=f"queued MOO exit dropped: {reason}")
 
     def _next_attempt(self, did: str) -> int:
         intents = [r for r in self._store.query(type="order_intent", limit=10000)
@@ -448,6 +530,7 @@ class ExecutionEngine:
                           "side": side, "quantity": quantity, "order_type": order_type,
                           "limit_price": limit_price, "intent_id": intent_id,
                           "initial_state": "created", "queued_moo": False,
+                          "full_close": bool(item.get("full_close")),
                           "priority": item.get("priority")},
                 producer="execution", subject=coid, recorded_at=self._now(),
                 links=[{"rel": "decision", "id": did}, {"rel": "intent", "id": intent_id}])
@@ -648,8 +731,10 @@ class ExecutionEngine:
                         "decision_id": p["decision_id"], "order_id": rec.id,
                         "ticker": p["ticker"], "quantity": p["quantity"],
                         "client_order_id": p["client_order_id"], "attempt": p["attempt"],
+                        "full_close": bool(p.get("full_close")),
                         "item": {"decision_id": p["decision_id"], "priority": priority,
-                                 "side": "sell", "quantity": p["quantity"]}})
+                                 "side": "sell", "quantity": p["quantity"],
+                                 "full_close": bool(p.get("full_close"))}})
                 continue
             coid = p["client_order_id"]
             status = by_coid.get(coid)

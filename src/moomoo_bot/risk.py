@@ -334,13 +334,15 @@ class RiskEngine:
         held = pos.quantity if pos else 0.0
         if held <= 0:
             return  # nothing to exit
+        if self._execution.has_pending_exit(ticker):
+            self._notify(f"Risk {action} on {ticker} skipped — a sell for this "
+                         "ticker is already in flight (score "
+                         f"{R:.2f}).")
+            return
         # one bypass per hard event: the same hard provenance never bypasses twice
         bypass = bool(hard_provenance) and self._hard_acted.get(ticker) != hard_provenance
-        if not self._caps_allow(ticker, action, now, bypass):
-            self._notify(f"Risk {action} on {ticker} skipped — too many risk actions "
-                         f"recently (score {R:.2f}).")
-            return
         fresh = self._fresh(ticker)
+        effective, qty = action, 0.0
         if action == "reduce":
             if not fresh:
                 self._notify(f"Risk reduce on {ticker} postponed — prices are stale, "
@@ -348,36 +350,44 @@ class RiskEngine:
                 return
             qty = float(math.floor(held * self._reduce_fraction))
             if qty <= 0:
-                return
-        else:  # close
+                if not self._config.get("risk.reduce_dust_to_close", True):
+                    return
+                effective = "close"  # dust: below one tradeable share — close instead
+        if effective == "close":
             qty = held  # stale/outside-session close queues MOO via execution (§9.4)
+        if not self._caps_allow(ticker, effective, now, bypass):
+            self._notify(f"Risk {effective} on {ticker} skipped — too many risk actions "
+                         f"recently (score {R:.2f}).")
+            return
         provenance = sorted(scores)
-        reason = (f"{action}: R={R:.3f} trend={trend} provenance={','.join(provenance)}")
+        reason = (f"{effective}: R={R:.3f} trend={trend} provenance={','.join(provenance)}"
+                  + (" (dust close)" if effective != action else ""))
         did = self._execution.author_exit(ticker, qty, priority="risk", reason=reason,
-                                          producer="risk_engine")
+                                          producer="risk_engine",
+                                          full_close=(effective == "close"))
         self._execution.drain()
         self._last_action[ticker] = now
         self._alerted_tier[ticker] = tier_level
         if bypass:
             self._hard_acted[ticker] = hard_provenance
-        if action == "reduce":
+        if effective == "reduce":
             self._reduces_today += 1
         else:
             self._closes_today += 1
         cause = ", ".join(p.replace("_", " ") for p in provenance) or "no single source"
-        what = (f"closing {ticker} ({qty:g} shares)" if action == "close"
+        what = (f"closing {ticker} ({qty:g} shares)" if effective == "close"
                 else f"cutting {ticker} from {held:g} to {held - qty:g} shares")
         summary = (f"{what} — score {R:.2f}, {_trend_text(trend)}, caused by "
                    f"{cause} (decision {did[:8]})")
         if bypass:
-            self._notify(f"OPERATOR: hard-event risk {action} on {ticker} overrode the "
+            self._notify(f"OPERATOR: hard-event risk {effective} on {ticker} overrode the "
                          f"usual limits — {summary}")
         self._notify(f"Risk engine: {summary}")
-        self._notify_pm(ticker, action, qty, did, R, trend)
+        self._notify_pm(ticker, effective, qty, did, R, trend)
         # advisory cycle for the orchestrator: it may review, never reverse (§9.4)
         if self._triggers is not None:
             self._triggers.request_cycle(ticker, {"kind": "risk_advisory", "decision_id": did,
-                                                  "action": action, "R": R, "trend": trend})
+                                                  "action": effective, "R": R, "trend": trend})
 
     def _notify_pm(self, ticker: str, action: str, qty: float, decision_id: str,
                    R: float, trend: str) -> None:

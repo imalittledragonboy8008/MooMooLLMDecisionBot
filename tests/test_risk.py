@@ -255,6 +255,47 @@ def test_stale_data_defers_reduce(env):
     assert any("prices are stale" in a for a in alerts)
 
 
+def test_reduce_of_one_share_becomes_dust_close(env):
+    # P6: a reduce that would sell 0 shares must close the dust, not no-op
+    store, clock, config, fake, portfolio, engine, risk, alerts = env
+    buy(engine, store, config, clock, "NVDA", 1)
+    portfolio.refresh()
+    risk._above_since[("NVDA", "reduce")] = clock() - timedelta(seconds=1800)
+    risk.observe("NVDA", "news_severity", "cluster:dust", 0.8, [])
+    portfolio.refresh()
+    risk.evaluate()
+    sells = [o for o in store.query(type="order", limit=10000)
+             if o.payload["side"] == "sell"]
+    assert sells and sells[0].payload["quantity"] == 1.0
+    assert risk._closes_today == 1 and risk._reduces_today == 0
+    assert any("Risk engine: closing NVDA" in a for a in alerts)
+    held = next((p.quantity for p in portfolio.refresh().positions
+                 if p.ticker == "NVDA"), 0.0)
+    assert held == 0.0
+
+
+def test_risk_skips_while_a_sell_is_in_flight(env):
+    # G0: a queued/half-done exit owns the ticker; no second sell is authored
+    store, clock, config, fake, portfolio, engine, risk, alerts = env
+    buy(engine, store, config, clock, "NVDA", 100)
+    clock.t = datetime(2026, 11, 16, 3, 0, tzinfo=ET)  # pre-market: MOO exit
+    portfolio.refresh()
+    risk._above_since[("NVDA", "reduce")] = clock() - timedelta(seconds=1800)
+    risk.observe("NVDA", "news_severity", "cluster:flight", 0.8, [])
+    risk.evaluate()
+    sells = [o for o in store.query(type="order", limit=10000)
+             if o.payload["side"] == "sell"]
+    assert len(sells) == 1
+    clock.advance(1800)  # cooldown cleared, trigger still sustained
+    risk.observe("NVDA", "news_severity", "cluster:flight", 0.8, [])
+    portfolio.refresh()
+    risk.evaluate()
+    sells = [o for o in store.query(type="order", limit=10000)
+             if o.payload["side"] == "sell"]
+    assert len(sells) == 1  # the in-flight exit owns the ticker
+    assert any("already in flight" in a for a in alerts)
+
+
 def test_exit_never_trapped_behind_failed_agent(env):
     store, clock, config, fake, portfolio, engine, risk, alerts = env
     ledger = BudgetLedger(config, now=clock)

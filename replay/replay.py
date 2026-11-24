@@ -606,12 +606,14 @@ class BarRun:
         anchored = [r.payload for r in store.query(type="extraction", limit=100000)
                     if r.payload.get("kind") == "entry_anchor"]
         fills = report.get("fill_detail") or []
+        buys = [f for f in fills if f.get("side") == "buy"]
         out = {
-            # every fill came from a ranked, sized leaderboard entry
+            # every entry (buy) fill came from a ranked, sized leaderboard entry;
+            # sell fills are deterministic exits and carry no entry triggers
             "all_fills_ranked": all(
                 [t["kind"] for t in
                  (store.get(f["decision_id"]).payload.get("trigger") or {}).get("triggers", [])]
-                == ["leaderboard_entry"] for f in fills) if fills else True,
+                == ["leaderboard_entry"] for f in buys) if buys else True,
             "entry_weights_capped": all(t["target_weight"] <= cap + 1e-9 for t in triggers),
             "agent_targets_anchored": bool(anchored) and all(
                 a["sized_target_weight"] < a["agent_target_weight"] for a in anchored),
