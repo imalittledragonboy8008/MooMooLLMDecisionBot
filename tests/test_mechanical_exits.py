@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from helpers import DAY, Clock, fake_session
+from helpers import DAY, HALF_DAY, Clock, fake_session
 from moomoo_bot.broker.types import OrderRequest
 from moomoo_bot.calendar import MarketCalendar
 from moomoo_bot.clock import to_utc_iso
@@ -184,6 +184,17 @@ def test_carried_holding_backfills_from_the_snapshot_before_the_order():
     assert [a["reason"] for a in env.mechanical.evaluate()] == ["atr_stop"]
 
 
+def test_backfill_reads_the_latest_buy_epoch():
+    env = make_env()
+    snapshot_row(env, "NVDA", 3.0, env.clock() - timedelta(minutes=5))
+    buy(env)  # first epoch at 10:00
+    env.clock.advance(minutes=30)
+    env.portfolio.refresh()  # keep the submission snapshot fresh
+    snapshot_row(env, "NVDA", 1.0, env.clock() - timedelta(minutes=5))
+    buy(env)  # latest epoch at 10:30
+    assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(1.0)
+
+
 def test_bought_holding_without_an_anchor_stays_unarmed_and_alerts():
     env = make_env()
     buy(env)                          # bought at 10:00 with no snapshot on record
@@ -288,6 +299,27 @@ def test_carried_holding_arms_after_the_close_from_today():
     env.clock.advance(hours=6, minutes=5)  # 16:05 ET, today is complete
     for minutes in (45, 60, 75):
         end = DAY.replace(hour=9, minute=30) + timedelta(minutes=minutes)
+        snapshot_row(env, "NVDA", 2.0, end, bar_end=end)
+    assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(2.0)
+
+
+def test_half_day_intraday_uses_the_previous_session_across_the_holiday():
+    env = make_env()
+    env.clock.now = HALF_DAY.replace(hour=12, minute=0)  # 2026-11-27, 13:00 close
+    carry(env)
+    wednesday = HALF_DAY - timedelta(days=2)  # 11-26 is Thanksgiving, closed
+    for minutes in (15, 30, 45):
+        end = wednesday.replace(hour=9, minute=30) + timedelta(minutes=minutes)
+        snapshot_row(env, "NVDA", 2.0, end, bar_end=end)
+    assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(2.0)
+
+
+def test_half_day_after_the_close_uses_the_same_session():
+    env = make_env()
+    env.clock.now = HALF_DAY.replace(hour=14, minute=0)
+    carry(env)
+    for minutes in (15, 30, 45):
+        end = HALF_DAY.replace(hour=9, minute=30) + timedelta(minutes=minutes)
         snapshot_row(env, "NVDA", 2.0, end, bar_end=end)
     assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(2.0)
 

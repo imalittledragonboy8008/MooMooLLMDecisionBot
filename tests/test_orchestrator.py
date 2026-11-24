@@ -491,6 +491,38 @@ def test_thesis_stores_horizon_review_deadline(env):
     assert parse_utc(thesis.payload["review_by"]) == e["clock"]() + timedelta(days=4)
 
 
+def test_reentry_after_a_full_exit_uses_the_new_entry_atr(env):
+    e = env
+    entry = CycleInput(cycle_id="c-entry-1", ticker="NVDA", lane="fast",
+                       interpretation_ids=[e["iid"]], source_item_ids=[e["sid"]],
+                       triggers=[{"kind": "leaderboard_entry", "rank": 1, "atr": 2.4}])
+    e["orch"].run(entry)
+    e["engine"].drain()
+    e["portfolio"].refresh()
+    assert e["store"].latest("thesis", subject="NVDA").payload["entry_atr"] == \
+        pytest.approx(2.4)
+
+    e["transport"].prop = proposal(e["iid"], action="sell", target=0.0)
+    e["transport"].revised = proposal(e["iid"], action="sell", target=0.0)
+    e["orch"].run(CycleInput(cycle_id="c-exit", ticker="NVDA", lane="slow",
+                             interpretation_ids=[e["iid"]], source_item_ids=[e["sid"]],
+                             triggers=[{"kind": "scheduled_review"}]))
+    e["engine"].drain()
+    e["portfolio"].refresh()
+    assert all(p.quantity == 0 for p in e["portfolio"].snapshot().positions
+               if p.ticker == "NVDA")
+
+    e["transport"].prop = proposal(e["iid"], action="buy", target=0.10)
+    e["transport"].revised = None
+    reentry = CycleInput(cycle_id="c-entry-2", ticker="NVDA", lane="fast",
+                         interpretation_ids=[e["iid"]], source_item_ids=[e["sid"]],
+                         triggers=[{"kind": "leaderboard_entry", "rank": 1, "atr": 1.0}])
+    e["orch"].run(reentry)
+    # the thesis left active by the completed round-trip must not anchor this epoch
+    assert e["store"].latest("thesis", subject="NVDA").payload["entry_atr"] == \
+        pytest.approx(1.0)
+
+
 def test_horizon_review_fires_once_and_hold_renews(env):
     e = env
     seed_position(e)

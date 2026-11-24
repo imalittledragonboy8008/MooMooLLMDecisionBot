@@ -246,7 +246,7 @@ class MechanicalExits:
             bar_end = rec.payload.get("bar_end")
             by_bar[bar_end] = max(atr, by_bar.get(bar_end, 0.0))
         min_bars = int(config.get("leaderboard.features.min_bars", 3))
-        if len([b for b in by_bar if b is not None]) < min_bars:
+        if not by_bar or len([b for b in by_bar if b is not None]) < min_bars:
             return None
         value = max(by_bar.values())
         thesis = self._thesis.active(ticker)

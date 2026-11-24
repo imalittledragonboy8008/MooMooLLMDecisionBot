@@ -299,8 +299,14 @@ class ThesisLog:
         else:
             deadline = horizon_review_deadline(horizon, self._now(), config)
         # the first anchor survives renews and scale-ups: avg_cost moves, but
-        # the volatility the entry was sized against must not drift with the day
-        anchor = positive_atr(prior.payload.get("entry_atr") if prior else None)
+        # the volatility the entry was sized against must not drift with the day.
+        # A flat book is a new epoch: a thesis left active by a completed
+        # round-trip must not anchor the re-entry.
+        snap = self._portfolio.snapshot()
+        open_qty = next((p.quantity for p in snap.positions if p.ticker == ticker),
+                        0.0) if snap else 0.0
+        anchor = positive_atr(prior.payload.get("entry_atr")
+                              if prior and open_qty > 0 else None)
         opening = entry or payload.get("action") in ("buy", "add")
         if anchor is None and entry:
             anchor = positive_atr(entry_atr)
