@@ -34,7 +34,7 @@ baskets:
     tickers:
     - AAPL
     - AMZN
-    - ASML
+    - AVGO
     - BRK.B
     - COST
     - GOOG
@@ -42,18 +42,18 @@ baskets:
     - LLY
     - META
     - MSFT
+    - PANW
     - SPCX
     - TSLA
-    - TSM
-    - V
+    - UNH
     - WMT
   high_vol:
     label: High-volatility growth / momentum
     tickers:
-    - AMAT
     - AMD
     - ANT
-    - AVGO
+    - ASML
+    - CRWD
     - DELL
     - GEV
     - INTC
@@ -61,10 +61,10 @@ baskets:
     - MU
     - NVDA
     - ORCL
-    - PANW
     - PLTR
+    - SKHY
     - SNDK
-    - UNH
+    - TSM
   leveraged:
     label: Leveraged / inverse ETFs (disabled by ceiling 0.0)
     tickers:
