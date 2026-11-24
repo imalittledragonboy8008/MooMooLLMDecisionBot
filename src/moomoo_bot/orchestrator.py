@@ -45,6 +45,10 @@ class _CycleBudgetExceeded(Exception):
 
 _STOP = object()  # critic loop says: do not validate this cycle
 
+# Same-session buy dedupe reads orders + transitions bounded; hitting the bound
+# is treated as "cannot prove the name is unbought" and fails closed.
+DEDUPE_QUERY_LIMIT = 2000
+
 
 def _coerce_analyst_drift(role: str, result: Any) -> Any:
     """Live drift (soak 2026-11-19): fundamental factor lists arrive as plain
@@ -1010,6 +1014,7 @@ class EntryPipeline:
         effective = look_through_weights(direct, baskets, enabled=look_through)
         max_new = int(config.get("leaderboard.entry.max_new_per_bar", 2))
         persist = int(config.get("leaderboard.budget.tier_change_persist_bars", 2))
+        bought_today, dedupe_closed = self._bought_this_session(now)
         fired: list[dict[str, Any]] = []
         entries = 0
         deferred: list[str] = []
@@ -1022,6 +1027,12 @@ class EntryPipeline:
             if kind is None:
                 continue
             if kind == "leaderboard_entry":
+                if dedupe_closed:
+                    deferred.append(f"{row.ticker}: order-history bound hit — buys skipped")
+                    continue
+                if row.ticker in bought_today:
+                    deferred.append(f"{row.ticker}: already bought this session")
+                    continue
                 if entries >= max_new:
                     deferred.append(f"{row.ticker}: max {max_new} new entries per bar")
                     continue
@@ -1106,6 +1117,22 @@ class EntryPipeline:
                 break
             streak += 1
         return streak
+
+    def _bought_this_session(self, now: datetime) -> tuple[set[str], bool]:
+        """Tickers with a buy the broker already accepted or filled inside this
+        loss window. Blocks same-day re-entry and scale-up from a fresh cycle.
+        Returns (tickers, bound_hit); a bound hit must skip ALL new buys."""
+        start = self._calendar.daily_loss_window_start(now)
+        orders = self._store.query(type="order", since=start, limit=DEDUPE_QUERY_LIMIT)
+        transitions = self._store.query(type="order_transition", since=start,
+                                        limit=DEDUPE_QUERY_LIMIT)
+        if len(orders) >= DEDUPE_QUERY_LIMIT or len(transitions) >= DEDUPE_QUERY_LIMIT:
+            return set(), True
+        buys = {rec.id: rec.payload.get("ticker") for rec in orders
+                if rec.payload.get("side") == "buy"}
+        accepted = {"accepted", "partially_filled", "filled"}
+        return ({buys[rec.subject] for rec in transitions
+                 if rec.subject in buys and rec.payload.get("to_state") in accepted}, False)
 
     def _fired_today(self, ticker: str, kind: str, band: str, now: datetime) -> bool:
         """Durable de-dupe: the decision log, not memory, so a restart cannot

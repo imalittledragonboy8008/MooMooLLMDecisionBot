@@ -29,6 +29,7 @@ import queue
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -48,7 +49,7 @@ from .config import (
     Secrets,
 )
 from .correlation import CorrelationEngine, cluster_factors
-from .discovery import REWRITABLE, write_baskets
+from .discovery import REWRITABLE, select_leveraged, write_baskets
 from .discovery import select as select_universe
 from .execution import ExecutionEngine
 from .features import FeatureEngine, IntradayFeatures
@@ -166,6 +167,7 @@ class Runtime:
                  alert: Callable[[str], None] | None = None,
                  operator_confirm: Callable[..., str | None] | None = None,
                  screener: Callable[..., list[ScreenRow]] | None = None,
+                 leveraged_screener: Callable[..., list[str]] | None = None,
                  http_get: Callable[..., bytes] = default_http_get):
         self._now = now
         self.store = store
@@ -188,6 +190,9 @@ class Runtime:
         self._screener = screener if screener is not None else (
             session.screen_us_stocks
             if getattr(session, "screener_available", False) else None)
+        self._leveraged_screener = leveraged_screener if leveraged_screener is not None else (
+            session.leveraged_etf_universe
+            if getattr(session, "leveraged_universe_available", False) else None)
         self._discovery_day: date | None = None
         self._discovery_retry_at: datetime | None = None
 
@@ -218,7 +223,7 @@ class Runtime:
         self.laya = laya or Laya(cfg)
         self.laya.set_universe(self.tickers)
         self.news = NewsVelocity(store, cfg, now=now, risk_sink=self.risk)
-        self.features = IntradayFeatures(cfg, self.recorder, now=now)
+        self.features = IntradayFeatures(cfg, self.recorder, calendar=self.calendar, now=now)
         self.correlation = CorrelationEngine(store, cfg, self.baskets, self.recorder, now=now)
         self.leaderboard = Leaderboard(store, cfg, self.baskets, self.recorder,
                                        self.features, self.news, now=now, alert=self._alert)
@@ -305,7 +310,8 @@ class Runtime:
     def maybe_discover(self, *, now: datetime | None = None,
                        snapshot: Any = None) -> dict[str, Any] | None:
         """One screener call per trading day, before the first bar. Rewrites
-        only low_vol/high_vol and hot-adopts the result.
+        low_vol/high_vol from the stock screen, leveraged from the ETF plate,
+        and hot-adopts the result.
 
         Never raises: discovery is auxiliary and must not abort a tick that
         still has risk exits to run. A failed or too-thin screen keeps the last
@@ -355,8 +361,33 @@ class Runtime:
             if result is None:
                 raise BrokerError(f"screener returned {len(rows)} rows, too few "
                                   "usable names — keeping the last universe")
+            lev_cfg = cfg.get("discovery.leveraged", {}) or {}
+            lev_basket = str(lev_cfg.get("basket", "leveraged"))
+            lev_names = int(lev_cfg.get("names", 5))
+            leveraged = None
+            lev_error = None
+            if (self._leveraged_screener is not None
+                    and bool(lev_cfg.get("enabled", False)) and lev_names > 0):
+                try:
+                    universe = self._leveraged_screener(
+                        direction=int(lev_cfg.get("direction", 1)),
+                        multiple=int(lev_cfg.get("multiple", 3000)),
+                        limit=lev_names)
+                    leveraged = select_leveraged(
+                        universe, names=lev_names,
+                        held=held & set(current.baskets.get(lev_basket, ())))
+                    if leveraged is None:
+                        raise BrokerError(
+                            f"leveraged plate returned {len(universe)} names, too "
+                            "few — keeping the last leveraged list")
+                except Exception as exc:
+                    # the stock half is independent: keep last day's leveraged list
+                    lev_error = str(exc)
+                    self._alert(f"Daily leveraged ETF scan failed ({exc}) — keeping "
+                                "the previous leveraged list.")
+            result = replace(result, leveraged=leveraged)
             changed = write_baskets(self.baskets.path, current.values, result,
-                                    rewrite=rewrite)
+                                    rewrite=rewrite, leveraged_basket=lev_basket)
             if changed:
                 self.baskets.reload()
         except Exception as exc:
@@ -371,7 +402,9 @@ class Runtime:
             "as_of": to_utc_iso(now), "screened": result.screened,
             "active": list(result.active), "low_vol": list(result.low_vol),
             "high_vol": list(result.high_vol), "added": list(result.added),
-            "removed": list(result.removed), "rewrote": changed,
+            "removed": list(result.removed),
+            "leveraged": list(result.leveraged) if result.leveraged is not None else None,
+            "leveraged_error": lev_error, "rewrote": changed,
             "min_price": min_price, "min_market_cap": min_cap,
             "min_turnover_usd": min_turnover,
         }

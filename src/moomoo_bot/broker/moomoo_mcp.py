@@ -265,6 +265,7 @@ class MoomooMCPClient:
 
     TURNOVER_DAYS = 5
     RANGE_DAYS = 20
+    US_ALL_PLATE = "US.USAALL"
 
     def screen_us_stocks(self, *, min_price: float, min_market_cap: float,
                          min_turnover_usd: float, limit: int = 300) -> list[ScreenRow]:
@@ -326,6 +327,39 @@ class MoomooMCPClient:
                 turnover_usd=_scaled(values[3], 1000.0 * self.TURNOVER_DAYS),
                 range_pct=_scaled(values[4]),
             ))
+        return out
+
+    def leveraged_etf_universe(self, *, direction: int = 1, multiple: int = 3000,
+                               limit: int = 5) -> list[str]:
+        """Most-liquid long-leverage ETFs, backend-ordered by turnover.
+
+        `quote_stock_screen` is stocks-only; the whole-US plate plus the ETF
+        leverage filters is the working source (verified live 2026-11-23:
+        58 long 3x funds). No ranked value comes back, so the returned order
+        IS the turnover ranking.
+        """
+        args = {
+            "plate_code": self.US_ALL_PLATE,
+            "leverage_direction": int(direction),
+            "leverage_multiple": int(multiple),
+            "sort_field": "TURNOVER",
+            "ascend": False,
+            "limit": max(1, min(int(limit), 1000)),
+        }
+        body = self._mcp.call("quote_plate_stock", args)
+        ret = body.get("ret_code")
+        if ret not in (None, 0):
+            message = f"quote_plate_stock: ret_code={ret} {body.get('ret_msg', '')}".strip()
+            if ret == -11:
+                raise RateLimitError(message)
+            raise BrokerError(message)
+        data = body.get("data") if isinstance(body.get("data"), dict) else body
+        rows = data.get("stock_list") or data.get("items") or data.get("list") or []
+        out: list[str] = []
+        for row in rows:
+            ticker = _plain_ticker(str(_pick(row, "code", "symbol") or ""))
+            if ticker and ticker not in out:
+                out.append(ticker)
         return out
 
     # -- intraday bars (plan P1) --------------------------------------------------

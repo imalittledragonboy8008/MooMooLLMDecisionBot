@@ -1,7 +1,8 @@
 """P7 tests: the bar-close entry pipeline, the internal event budget, the rank
 gate inside the EXISTING validator, and the deterministic exposure anchor.
 
-Hand-computable numbers with the shipped config (see test_sizing):
+Hand-computable numbers with the baseline risk profile pinned below (see
+test_sizing; the shipped contest profile is asserted there):
 
     price 100, ATR 4, p95 -> target 0.0546875  (54 whole shares of a $100k book)
     price 100, ATR 2, p95 -> 0.0875 x 1.25 clipped to max_target 0.08
@@ -43,11 +44,15 @@ PRICES = {"NVDA": 100.0, "AMD": 120.0, "TSLA": 240.0, "MU": 90.0,
           "GOOGL": 170.0, "SPY": 500.0, "QQQ": 450.0}
 UNIVERSE = list(PRICES)
 TARGET = 0.0546875
+BASELINE_RISK = dict(leaderboard__sizing__risk_per_name_pct=0.0035,
+                     leaderboard__sizing__atr_stop_multiple=2.0,
+                     leaderboard__sizing__max_target_weight=0.08,
+                     leaderboard__caps__single_name_pct=0.08)
 
 
 def make_env(monkeypatch, *, cfg=None, now=NOW, cash=100_000.0, tickers=None, prices=None):
     st = store()
-    cfg = cfg if cfg is not None else config_with()
+    cfg = cfg if cfg is not None else config_with(**BASELINE_RISK)
     clock = Clock(now)
     monkeypatch.setattr(fake_mod, "now_utc", clock)
     book = {**PRICES, **(prices or {})}
@@ -301,6 +306,37 @@ def test_no_rows_means_no_events(monkeypatch):
     assert queued(env) == []
 
 
+def accepted_buy(env, ticker):
+    rec = env.store.append(
+        "order", {"client_order_id": f"c-{ticker}", "ticker": ticker, "side": "buy",
+                  "quantity": 1.0, "initial_state": "submitted"},
+        producer="execution", subject=f"c-{ticker}", recorded_at=env.clock())
+    env.store.append(
+        "order_transition", {"from_state": "submitted", "to_state": "accepted",
+                             "actor": "broker", "reason": "test"},
+        producer="broker", subject=rec, recorded_at=env.clock())
+
+
+def test_a_name_bought_this_session_is_not_proposed_again(monkeypatch):
+    env = make_env(monkeypatch)
+    accepted_buy(env, "NVDA")
+    write_row(env, "NVDA", rank=1, percentile=95.0)
+    write_row(env, "AMD", rank=2, percentile=85.0)
+    fired = env.pipeline.on_bar_close()
+    assert [t["ticker"] for t in fired] == ["AMD"]
+    assert any("NVDA: already bought this session" in a for a in env.alerts)
+
+
+def test_dedupe_fails_closed_when_the_order_scan_hits_its_bound(monkeypatch):
+    monkeypatch.setattr("moomoo_bot.orchestrator.DEDUPE_QUERY_LIMIT", 1)
+    env = make_env(monkeypatch)
+    accepted_buy(env, "AMD")
+    write_row(env, "NVDA", rank=1, percentile=95.0)
+    write_row(env, "AMD", rank=2, percentile=85.0)
+    assert env.pipeline.on_bar_close() == []
+    assert any("order-history bound hit" in a for a in env.alerts)
+
+
 def test_a_confirmed_leader_is_proposed_at_the_sized_weight(monkeypatch):
     env = make_env(monkeypatch)
     write_row(env, "NVDA", rank=1, percentile=95.0)
@@ -424,7 +460,8 @@ def test_an_exhausted_budget_defers_the_entry(monkeypatch):
 
 
 def test_the_per_bar_pace_resets_and_the_slot_goes_to_the_next_name(monkeypatch):
-    env = make_env(monkeypatch, cfg=config_with(leaderboard__entry__max_new_per_bar=1))
+    env = make_env(monkeypatch, cfg=config_with(
+        leaderboard__entry__max_new_per_bar=1, **BASELINE_RISK))
     write_row(env, "NVDA", rank=1)
     write_row(env, "AMD", rank=2)
     assert [t["ticker"] for t in env.pipeline.on_bar_close()] == ["NVDA"]
@@ -441,7 +478,8 @@ def test_the_per_bar_pace_resets_and_the_slot_goes_to_the_next_name(monkeypatch)
 
 
 def test_a_reduce_is_proposed_even_with_the_budget_spent(monkeypatch):
-    env = make_env(monkeypatch, cfg=config_with(leaderboard__budget__daily_events=0))
+    env = make_env(monkeypatch, cfg=config_with(
+        leaderboard__budget__daily_events=0, **BASELINE_RISK))
     seed(env, "NVDA", 100)                              # 10% of the book
     write_row(env, "NVDA", rank=1, percentile=50.0)
     fired = env.pipeline.on_bar_close()
@@ -596,7 +634,8 @@ def test_etf_look_through_reduces_the_entry(monkeypatch):
 
 
 def test_look_through_can_be_disabled_without_touching_the_score(monkeypatch):
-    env = make_env(monkeypatch, cfg=config_with(leaderboard__caps__look_through=False))
+    env = make_env(monkeypatch, cfg=config_with(
+        leaderboard__caps__look_through=False, **BASELINE_RISK))
     seed(env, "SPY", 70)
     write_row(env, "NVDA")
     fired = env.pipeline.on_bar_close()
@@ -646,7 +685,7 @@ def test_the_cash_floor_binds_before_the_position_cap(monkeypatch):
 
 
 def test_a_disabled_basket_never_buys(monkeypatch):
-    env = make_env(monkeypatch)
+    env = make_env(monkeypatch, cfg=config_with(leaderboard__ceilings__leveraged=0.0))
     write_row(env, "TQQQ", basket="leveraged", rank=1)
     assert env.pipeline.on_bar_close() == []
 
@@ -718,7 +757,8 @@ def test_the_second_entry_sizes_against_the_cash_the_first_claimed(monkeypatch):
 
 
 def test_the_basket_ceiling_binds_across_two_live_entries(monkeypatch):
-    env = make_env(monkeypatch, cfg=config_with(leaderboard__ceilings__high_vol=0.07))
+    env = make_env(monkeypatch, cfg=config_with(
+        leaderboard__ceilings__high_vol=0.07, **BASELINE_RISK))
     write_row(env, "NVDA", rank=1, percentile=95.0)
     write_row(env, "AMD", rank=2, percentile=85.0)
     fired = env.pipeline.on_bar_close()
@@ -729,7 +769,8 @@ def test_the_basket_ceiling_binds_across_two_live_entries(monkeypatch):
 
 
 def test_a_cluster_cap_binds_across_two_live_entries(monkeypatch):
-    env = make_env(monkeypatch, cfg=config_with(leaderboard__ceilings__high_vol=0.35))
+    env = make_env(monkeypatch, cfg=config_with(
+        leaderboard__ceilings__high_vol=0.35, **BASELINE_RISK))
     for ticker in ("NVDA", "AMD"):
         env.store.append("correlation_snapshot",
                          {"ticker": ticker, "cluster": "c1",

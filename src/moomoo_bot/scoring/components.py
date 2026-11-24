@@ -16,6 +16,7 @@ from ..config import ConfigSnapshot
 from .conformity import conformity_score
 from .momentum import momentum_score
 from .news import NewsScore
+from .trend import trend_score
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,7 @@ class ComponentScores:
     conformity: float | None
     news: float | None
     momentum: float | None
+    trend: float | None = None
     news_blocked: bool = False
     basket_disabled: bool = False
     degraded: list[str] = field(default_factory=list)
@@ -35,20 +37,25 @@ class ComponentScores:
     def as_dict(self) -> dict[str, Any]:
         return {"ticker": self.ticker, "basket": self.basket, "regime": self.regime,
                 "bar_end": self.bar_end, "conformity": self.conformity, "news": self.news,
-                "momentum": self.momentum, "news_blocked": self.news_blocked,
+                "momentum": self.momentum, "trend": self.trend,
+                "news_blocked": self.news_blocked,
                 "basket_disabled": self.basket_disabled, "degraded": self.degraded,
                 "detail": self.detail}
 
 
 def score_components(ticker: str, basket: str, intraday: Mapping[str, Any],
-                     news: NewsScore | None, config: ConfigSnapshot) -> ComponentScores:
-    """`intraday` is an IntradayFeatures.compute() payload."""
+                     news: NewsScore | None, config: ConfigSnapshot, *,
+                     trend_scale: float | None = None) -> ComponentScores:
+    """`intraday` is an IntradayFeatures.compute() payload; `trend_scale` is the
+    (basket, regime) cross-sectional scale, absent when the group is too small."""
     features = intraday.get("features") or {}
     conf = conformity_score(features, basket, config)
     mom = momentum_score(features, news.net if news is not None else None, config)
+    trend = trend_score(features, trend_scale)
     degraded = [f"features:{d}" for d in intraday.get("degraded") or []]
     degraded += [f"conformity:{d}" for d in conf.degraded]
     degraded += [f"momentum:{d}" for d in mom.degraded]
+    degraded += [f"trend:{d}" for d in trend.degraded]
     if news is None:
         degraded.append("news:absent")
         news_score = None
@@ -60,9 +67,10 @@ def score_components(ticker: str, basket: str, intraday: Mapping[str, Any],
     return ComponentScores(
         ticker=ticker, basket=basket,
         regime=intraday.get("regime"), bar_end=intraday.get("bar_end"),
-        conformity=conf.score, news=news_score, momentum=mom.score,
+        conformity=conf.score, news=news_score, momentum=mom.score, trend=trend.score,
         news_blocked=blocked, basket_disabled=conf.disabled, degraded=degraded,
         detail={"conformity": conf.as_dict(), "momentum": mom.as_dict(),
+                "trend": trend.as_dict(),
                 "news": news.as_dict() if news is not None else None,
                 "features": dict(features)},
     )

@@ -1,9 +1,10 @@
 # Basket membership, sector/theme labels, and ETF look-through holdings.
 #
 # low_vol and high_vol are refreshed automatically once per trading day by the
-# discovery screen (see `discovery:` in config.yaml). broad_etf and leveraged
-# stay hand-maintained. Labels and ETF holdings are never rewritten; a newly
-# discovered name simply has no label until one is added here.
+# stock screen, and leveraged from the most liquid long-3x ETF plate (see
+# `discovery:` in config.yaml). broad_etf stays hand-maintained. Labels and ETF
+# holdings are never rewritten; a newly discovered name simply has no label
+# until one is added here.
 #
 # This file is the CLASSIFICATION surface. Every numeric knob — ceilings,
 # weights, caps, thresholds — lives in config.yaml under `leaderboard:` so it
@@ -66,7 +67,7 @@ baskets:
     - SNDK
     - UNH
   leveraged:
-    label: Leveraged / inverse ETFs (disabled by ceiling 0.0)
+    label: Liquid long 3x ETFs (refreshed daily)
     tickers:
     - TQQQ
     - SOXL

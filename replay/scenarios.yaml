@@ -393,7 +393,7 @@ scenarios:
       # the floor binds at SIZING time; fills cross the spread + slippage, so
       # marked-to-market cash may sit a few bps under it (cost, not a breach)
       "min_cash_pct>=": 0.895
-      "max_single_pct<=": 0.085
+      "max_single_pct<=": 0.12
       audits: {entry_weights_capped: true}
 
   - id: correlation_cluster_cap
@@ -418,7 +418,8 @@ scenarios:
       - {at: "2026-11-17T09:45:00-05:00", tickers: [NVDA, AMD, AVGO, SMCI, MU]}
       - {at: "2026-11-18T09:45:00-05:00", tickers: [NVDA, AMD, AVGO, SMCI, MU]}
     expect:
-      "fills>=": 2
+      # one contest-sized name (~10%) exhausts the 10% cluster budget
+      "fills>=": 1
       "avg_cash_pct>=": 0.5                 # blocked capacity stays cash, never handed to rank 6
       "min_cash_pct>=": 0.15
       audits: {entry_weights_capped: true, cash_floor_held: true}
