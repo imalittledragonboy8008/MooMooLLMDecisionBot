@@ -1,8 +1,9 @@
 """Discovery: whole-market screen → active pool → low/high-vol baskets.
 
 The screener request/response shape is pinned here (it was recovered from the
-MCP tool schema), and the writer must never disturb broad_etf, leveraged,
-labels or ETF look-through holdings.
+MCP tool schema), and the writer must never disturb broad_etf, labels or ETF
+look-through holdings. The leveraged list changes only when a leveraged
+selection is present.
 """
 
 from __future__ import annotations
@@ -11,7 +12,8 @@ import yaml
 
 from moomoo_bot.broker.moomoo_mcp import MoomooMCPClient
 from moomoo_bot.broker.types import ScreenRow
-from moomoo_bot.discovery import DiscoveryResult, select, write_baskets
+from moomoo_bot.discovery import (DiscoveryResult, select, select_leveraged,
+                                  write_baskets)
 
 ROWS = [
     ScreenRow("AAA", turnover_usd=50e6, range_pct=1.0),
@@ -64,6 +66,14 @@ def test_select_skips_fixed_baskets_and_keeps_held_names():
     assert result.high_vol == ("BBB", "ZZZ")  # held with no row keeps high_vol
 
 
+def test_leveraged_selection_keeps_the_plate_order_and_held_names():
+    ranked = ["SOXL", "TQQQ", "SPXL", "UPRO"]
+    assert select_leveraged(ranked, names=3) == ("SOXL", "TQQQ", "SPXL")
+    assert select_leveraged(ranked, names=3, held={"UPRO"}) == \
+        ("SOXL", "TQQQ", "SPXL", "UPRO")
+    assert select_leveraged(["SOXL", "TQQQ"], names=3) is None
+
+
 def test_write_baskets_touches_only_the_discovered_lists(tmp_path):
     path = tmp_path / "baskets.yaml"
     path.write_text("# header line\n\n" + yaml.safe_dump(BASKETS), encoding="utf-8")
@@ -81,6 +91,17 @@ def test_write_baskets_touches_only_the_discovered_lists(tmp_path):
     assert updated["labels"] == BASKETS["labels"]
     assert updated["etf_holdings"] == BASKETS["etf_holdings"]
     assert write_baskets(path, updated, result) is False
+
+
+def test_write_baskets_rewrites_leveraged_only_when_selected(tmp_path):
+    path = tmp_path / "baskets.yaml"
+    path.write_text(yaml.safe_dump(BASKETS), encoding="utf-8")
+    result = DiscoveryResult(screened=4, low_vol=("AAA",), high_vol=("BBB",),
+                             added=(), removed=(), leveraged=("SOXL", "TQQQ"))
+    assert write_baskets(path, BASKETS, result) is True
+    updated = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert updated["baskets"]["leveraged"]["tickers"] == ["SOXL", "TQQQ"]
+    assert updated["baskets"]["low_vol"]["tickers"] == ["AAA"]
 
 
 class StubMCP:
@@ -133,3 +154,18 @@ def test_screener_client_accepts_a_bare_payload():
         limit=900)
     assert [r.ticker for r in rows] == ["NVDA"]
     assert mcp.calls[0][1]["limit"] == 300
+
+
+def test_leveraged_client_uses_the_us_plate_and_turnover_order():
+    mcp = StubMCP({"ret_code": 0, "data": {"stock_list": [
+        {"code": "US.SOXL", "stock_type": "ETF"},
+        {"code": "US.TQQQ", "stock_type": "ETF"},
+        {"code": "US.SOXL", "stock_type": "ETF"}]}})
+    tickers = MoomooMCPClient(mcp, acc_id=1).leveraged_etf_universe(limit=2)
+    assert tickers == ["SOXL", "TQQQ"]
+    name, args = mcp.calls[0]
+    assert name == "quote_plate_stock"
+    assert args["plate_code"] == "US.USAALL"
+    assert args["leverage_direction"] == 1
+    assert args["leverage_multiple"] == 3000
+    assert (args["sort_field"], args["ascend"]) == ("TURNOVER", False)

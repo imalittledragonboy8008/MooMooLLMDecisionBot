@@ -298,14 +298,64 @@ class IntradayFeatures:
     snapshot so every score is reproducible from its inputs."""
 
     def __init__(self, config: ConfigSnapshot, recorder: BarRecorder, *,
+                 calendar: MarketCalendar | None = None,
                  now: Callable[[], datetime] = now_utc):
         self._config = config
         self._recorder = recorder
+        self._calendar = calendar or MarketCalendar()
         self._now = now
 
     @property
     def atr_window(self) -> int:
         return int(self._config.get("leaderboard.features.atr_window", 14))
+
+    def _session_trend(self, sessions: dict[date, list[Bar]], now: datetime) -> dict[str, Any]:
+        """Closed-session return vs its own daily sigma. A session counts only
+        once its close has passed, and every anchor pair must be consecutive
+        trading days — a weekend or missing session is a gap, never folded in."""
+        cfg = self._config
+        sessions_n = int(cfg.get("leaderboard.trend.sessions", 1))
+        sigma_n = int(cfg.get("leaderboard.trend.sigma_sessions", 10))
+        min_returns = int(cfg.get("leaderboard.trend.min_returns", 5))
+        closed: list[tuple[date, list[Bar]]] = []
+        for d in sorted(sessions):
+            close = self._calendar.scheduled_session(d).close_dt()
+            if close is not None and now >= close:
+                closed.append((d, sessions[d]))
+        dates = [d for d, _ in closed]
+        closes = [s[-1].close for _, s in closed]
+        keep = sigma_n + 1
+        out: dict[str, Any] = {
+            "session_return": None, "sigma_daily": None, "ratio": None,
+            "inputs": {"session_dates": [d.isoformat() for d in dates[-keep:]],
+                       "closes": closes[-keep:]},
+            "degraded": [],
+        }
+        if len(closes) <= sessions_n:
+            out["degraded"].append("trend_history")
+            return out
+        start = len(dates) - 1 - sessions_n
+        if not all(self._calendar.next_trading_day(dates[i]) == dates[i + 1]
+                   for i in range(start, len(dates) - 1)):
+            out["degraded"].append("trend_gap")
+            return out
+        base = closes[-1 - sessions_n]
+        if base > 0:
+            out["session_return"] = closes[-1] / base - 1.0
+        returns = []
+        for i in range(max(1, len(dates) - sigma_n), len(dates)):
+            if self._calendar.next_trading_day(dates[i - 1]) != dates[i]:
+                continue
+            prev = closes[i - 1]
+            if prev > 0:
+                returns.append(closes[i] / prev - 1.0)
+        if len(returns) >= min_returns:
+            out["sigma_daily"] = statistics.pstdev(returns)
+        else:
+            out["degraded"].append("trend_sigma")
+        if out["session_return"] is not None and out["sigma_daily"]:
+            out["ratio"] = out["session_return"] / out["sigma_daily"]
+        return out
 
     def compute(self, ticker: str, bars: list[Bar], *,
                 now: datetime | None = None) -> dict[str, Any]:
@@ -322,6 +372,7 @@ class IntradayFeatures:
         today = sessions[session_date]
         min_bars = int(cfg.get("leaderboard.features.min_bars", 3))
         roc_bars = cfg.get("leaderboard.momentum.roc_bars", [1, 2, 3])
+        trend = self._session_trend(sessions, now)
         features: dict[str, Any] = {
             "atr": atr(today, window),
             "atr_pct": atr_pct(today, window),
@@ -335,6 +386,10 @@ class IntradayFeatures:
             "last_close": today[-1].close,
             "bar_volume": today[-1].volume,
             "session_bar_count": len(today),
+            "session_return": trend["session_return"],
+            "sigma_daily": trend["sigma_daily"],
+            "trend_ratio": trend["ratio"],
+            "trend_inputs": trend["inputs"],
         }
         degraded = [name for name in ("atr_pct", "vwap", "vwap_adherence", "rvol")
                     if features[name] is None]
@@ -342,6 +397,7 @@ class IntradayFeatures:
             degraded.append("insufficient_session_bars")
         if any(v is None for v in features["roc"].values()):
             degraded.append("roc_window")
+        degraded.extend(trend["degraded"])
         return {
             "ticker": ticker,
             "as_of": to_utc_iso(now),

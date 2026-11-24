@@ -22,10 +22,11 @@ universe:
 
 # Daily universe discovery. One whole-market US screen (competition floors are
 # applied server-side: price, market cap, 5-day dollar volume) picks the active
-# pool that is polled intraday. Only low_vol/high_vol are rewritten; broad_etf
-# and leveraged stay hand-maintained. Held names are always kept, so a position
-# never loses its bars, spread or exit path. Fails closed: a failed or too-thin
-# screen keeps the last good universe.
+# pool that is polled intraday; a separate ETF-plate query picks the leveraged
+# names. low_vol/high_vol/leveraged are rewritten; broad_etf stays hand-
+# maintained. Held names are always kept, so a position never loses its bars,
+# spread or exit path. Fails closed: a failed or too-thin screen keeps the last
+# good universe.
 discovery:
   enabled: true
   run_after_et: "09:00"            # first tick at/after this ET time, once per trading day
@@ -33,10 +34,16 @@ discovery:
   screen_limit: 300                # one page per day; 300 is the backend hard cap
                                    # and the page is the 300 largest caps, re-ranked
                                    # locally by 5-day dollar volume
-  active_names: 30                 # names polled intraday (15-min bars + order books)
+  active_names: 50                 # names polled intraday (15-min bars + order books)
   min_candidates: 15               # fewer usable rows than this ⇒ no rewrite
   high_vol_share: 0.5              # top share of the pool by 20-day range ⇒ high_vol
   baskets: [low_vol, high_vol]
+  leveraged:                       # top liquid long-3x ETFs from the US.USAALL plate
+    enabled: true
+    basket: leveraged
+    names: 5                       # fewer usable rows than this ⇒ keep the last list
+    direction: 1                   # 1=long, 2=short
+    multiple: 3000                 # 3x, API-scaled ×1000
 
 # Moomoo x Qoder AI Paper Trading Agent Challenge guardrails. These are the
 # competition's rules, not tuning knobs: hard ceilings checked on every entry.
@@ -279,7 +286,7 @@ reviews:
   # the thesis with a new horizon (never extended silently).
   horizon_review:
     hours: 4                    # "hours" / intraday / current cycle
-    days: 3                     # "days", or any horizon text that does not parse
+    days: 2                     # "days" — 1–3 day holds, reviewed fast
     weeks: 2                    # "weeks" / months
     # Short-term contest: no thesis may sit unreviewed past this many calendar
     # days, whatever horizon the agent claimed.
@@ -318,27 +325,41 @@ leaderboard:
     max_age_seconds: 1200             # a completed bar older than this is stale for scoring
     recorder: true                    # record bars from day one, even in read-only mode
 
-  # Fraction of NAV per basket. Sums to 0.75 = 1 - cash.target_pct.
-  # leveraged 0.0 disables the basket entirely (profile stubbed, no entries).
-  ceilings:
-    broad_etf: 0.35
+  # Fraction of NAV per basket. Sums to 0.85 = 1 - cash.hard_floor_pct:
+  # the 5-day contest book may deploy up to 85%, never the last 15%.
+  # A 0.0 ceiling disables that basket entirely (eligibility gate).
+  ceilings:                         # sum stays 0.85 = 1 − cash.hard_floor_pct
+    broad_etf: 0.30
     low_vol: 0.25
-    high_vol: 0.15
-    leveraged: 0.0
+    high_vol: 0.20
+    leveraged: 0.10
 
   cash:
-    target_pct: 0.25                  # aim to keep a quarter in cash
+    target_pct: 0.15                  # contest intent: deploy up to 85%
     hard_floor_pct: 0.15              # invariant: never below this
 
-  # Base score = weighted mean of conformity and momentum only (weights
-  # renormalize, so these normalize to 1). News is deliberately not a weighted
-  # component: it still gates momentum and can still block entries, but it does
-  # not move the rank.
+  # Base score = weighted mean of conformity, momentum and (for stock baskets)
+  # the closed-session trend. Weights renormalize over the components that
+  # scored. News is deliberately not weighted: it still gates momentum and can
+  # block entries, but it does not move the rank. Broad ETFs and leveraged
+  # funds keep the intraday-only mix — their overnight trend is not the edge
+  # this contest rewards.
   weights:
     broad_etf: {conformity: 0.625, momentum: 0.375}
-    low_vol:   {conformity: 0.500, momentum: 0.500}
-    high_vol:  {conformity: 0.455, momentum: 0.545}
+    low_vol:   {conformity: 0.25, momentum: 0.40, trend: 0.35}
+    high_vol:  {conformity: 0.25, momentum: 0.40, trend: 0.35}
     leveraged: {conformity: 0.455, momentum: 0.545}
+
+  # 1-day signal for the 5-day window: yesterday-close-to-close return in units
+  # of the name's own daily sigma. Sigma needs `min_returns` consecutive-session
+  # returns. A (basket, regime) group with fewer than `min_peers` trend-present
+  # names zeroes the trend weight for EVERY row in that group.
+  trend:
+    sessions: 1
+    sigma_sessions: 10
+    min_returns: 5
+    min_peers: 3
+    scale_stdev_multiple: 2.0         # full scale = 2 x cross-sectional stdev
 
   # Per-basket conformity profiles. `prefer: low|high|band` is what makes the
   # SAME feature value good in one basket and bad in another (high ATR is a fit
@@ -356,8 +377,10 @@ leaderboard:
       atr_pct:        {weight: 0.40, prefer: high, low: 0.0060, high: 0.0250}
       vwap_adherence: {weight: 0.25, prefer: band, low: 0.30,   high: 0.80, tolerance: 0.40}
       rvol:           {weight: 0.35, prefer: high, low: 1.00,   high: 2.50}
-    leveraged:
-      stub: true                      # disabled basket; never scored, never traded
+    leveraged:                        # 3x funds: wide ATR, tradable intraday trend
+      atr_pct:        {weight: 0.40, prefer: high, low: 0.0100, high: 0.0600}
+      vwap_adherence: {weight: 0.30, prefer: band, low: 0.30,   high: 0.80, tolerance: 0.40}
+      rvol:           {weight: 0.30, prefer: high, low: 1.00,   high: 3.00}
 
   eligibility:                        # a failed gate means NO score, not a low score
     min_addv_usd: 20000000            # average daily dollar volume
@@ -403,15 +426,15 @@ leaderboard:
     band_high: 0.70
 
   caps:                               # all tighter than the competition wall
-    single_name_pct: 0.08             # working cap (competition allows 0.40)
+    single_name_pct: 0.12             # contest cap (competition allows 0.40)
     cluster_nav_pct: 0.10
     cluster_basket_fraction: 0.60     # cluster <= 60% of its basket's budget
     sector_nav_pct: 0.25              # also wired into risk.factor_groups enforcement
     look_through: true                # ETF holdings count with direct exposure
 
   sizing:
-    risk_per_name_pct: 0.0035         # 0.35% of equity risked per name (spec 0.25–0.5%)
-    atr_stop_multiple: 2.0            # stop distance = 2 x ATR
+    risk_per_name_pct: 0.005          # 0.50% of equity risked per name (contest: top of band)
+    atr_stop_multiple: 2.5            # wider stop fits a 1–3 day hold
     rank_multipliers:
       p90: 1.25                       # >= 90th percentile
       p70: 1.00                       # 70th–90th
@@ -419,7 +442,7 @@ leaderboard:
       below_p40: 0.0                  # < 40th: exit review via risk tiers
     edge_capture_fraction: 0.5        # fraction of ATR expected over the holding horizon
     min_edge_ratio: 1.5               # expected edge must beat round-trip cost by this
-    max_target_weight: 0.08
+    max_target_weight: 0.12
 
   entry:
     top_n: 10                         # only ranks 1–10 are tradeable; rank 11 is never promoted

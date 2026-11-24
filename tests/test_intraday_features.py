@@ -5,13 +5,14 @@ in a definition (typical price, ATR window, adherence, RVOL baseline) fails here
 rather than silently shifting every score.
 """
 
-from datetime import timedelta
+import statistics
+from datetime import datetime, time, timedelta
 
 import pytest
 
 from moomoo_bot.bars import BarRecorder, regime_of
 from moomoo_bot.calendar import MarketCalendar
-from moomoo_bot.clock import parse_utc
+from moomoo_bot.clock import ET, parse_utc
 from moomoo_bot.features import (
     IntradayFeatures,
     atr,
@@ -291,6 +292,36 @@ def test_insufficient_session_bars_is_flagged():
     out = eng.for_ticker(T, now=NOW)
     assert "insufficient_session_bars" in out["degraded"]
     assert out["features"]["atr_pct"] is not None  # one TR is still a valid ATR
+    st.close()
+
+
+def test_trend_uses_closed_sessions_only_and_stays_off_a_gap():
+    eng, rec, st = engine()
+    cal = MarketCalendar()
+    days, d = [], DAY.date()
+    for _ in range(7):
+        d = cal.previous_trading_day(d)
+        days.append(d)
+    days.reverse()
+    closes = [100.0 + i for i in range(7)]
+    history = [bar(T, datetime.combine(day, time(10, 0), tzinfo=ET), close=close)
+               for day, close in zip(days, closes)]
+    today = bar(T, DAY.replace(hour=9, minute=45), close=200.0)   # an intraday jump
+    out = eng.compute(T, history + [today], now=NOW)
+    f = out["features"]
+    returns = [closes[i] / closes[i - 1] - 1.0 for i in range(1, len(closes))]
+    sigma = statistics.pstdev(returns)
+    assert f["session_return"] == pytest.approx(closes[-1] / closes[-2] - 1.0)
+    assert f["sigma_daily"] == pytest.approx(sigma)
+    assert f["trend_ratio"] == pytest.approx((closes[-1] / closes[-2] - 1.0) / sigma)
+    assert f["trend_inputs"]["session_dates"][-1] == days[-1].isoformat()
+    assert f["trend_inputs"]["closes"][-1] == closes[-1]     # today is not folded in
+    assert "trend_history" not in out["degraded"]
+    # a hole in the closed-session sequence is a gap, never a silent span
+    holed = [b for b in history if b.end.date() != days[-2]]
+    gap = eng.compute(T, holed + [today], now=NOW)
+    assert gap["features"]["trend_ratio"] is None
+    assert "trend_gap" in gap["degraded"]
     st.close()
 
 

@@ -3,8 +3,9 @@
 The screener applies the competition floors itself (US market, price floor,
 market-cap floor, 5-day dollar volume). This module then picks the most liquid
 names for the pool that is polled intraday, splits them into low/high-vol
-baskets, and rewrites only those two basket lists. Broad ETFs and leveraged
-funds stay hand-maintained.
+baskets, and rewrites only those two basket lists. The leveraged basket comes
+from a separate ETF-plate query, already ranked by turnover; broad ETFs stay
+hand-maintained.
 
 Fail closed at every step: too few usable rows, a write failure, or a reload
 failure keeps the last good classification. A held name is never dropped from
@@ -32,6 +33,7 @@ class DiscoveryResult:
     high_vol: tuple[str, ...]
     added: tuple[str, ...]
     removed: tuple[str, ...]
+    leveraged: tuple[str, ...] | None = None   # None ⇒ keep the last leveraged list
 
     @property
     def active(self) -> tuple[str, ...]:
@@ -41,10 +43,13 @@ class DiscoveryResult:
         def names(seq: tuple[str, ...]) -> str:
             return ", ".join(seq) if seq else "none"
 
-        return (f"Daily stock scan for {day}: screened {self.screened}, "
-                f"picked {len(self.active)} ({len(self.low_vol)} calm / "
-                f"{len(self.high_vol)} volatile) — added: {names(self.added)}; "
-                f"removed: {names(self.removed)}")
+        message = (f"Daily stock scan for {day}: screened {self.screened}, "
+                   f"picked {len(self.active)} ({len(self.low_vol)} calm / "
+                   f"{len(self.high_vol)} volatile) — added: {names(self.added)}; "
+                   f"removed: {names(self.removed)}")
+        if self.leveraged is not None:
+            message += f"; leveraged: {names(self.leveraged)}"
+        return message
 
 
 def select(rows: Iterable[ScreenRow], *, active_names: int, high_vol_share: float,
@@ -105,9 +110,23 @@ def select(rows: Iterable[ScreenRow], *, active_names: int, high_vol_share: floa
         added=tuple(sorted(after - before)), removed=tuple(sorted(before - after)))
 
 
+def select_leveraged(tickers: Iterable[str], *, names: int,
+                     held: Iterable[str] = ()) -> tuple[str, ...] | None:
+    """Top `names` plate rows in turnover order, plus any HELD name that fell
+    out of the cut. Fewer usable rows than `names` returns None so the caller
+    keeps the last leveraged list."""
+    ranked = list(dict.fromkeys(ticker for ticker in tickers if ticker))
+    names = max(1, int(names))
+    if len(ranked) < names:
+        return None
+    picked = ranked[:names]
+    return tuple(picked + sorted(set(held) - set(picked)))
+
+
 def apply(values: Mapping[str, Any], result: DiscoveryResult,
-          rewrite: Iterable[str] = REWRITABLE) -> dict[str, Any]:
-    """New baskets document with only the rewritable ticker lists replaced.
+          rewrite: Iterable[str] = REWRITABLE,
+          leveraged_basket: str = "leveraged") -> dict[str, Any]:
+    """New baskets document with only the discovered ticker lists replaced.
     Labels, ETF holdings and every other basket are carried through verbatim."""
     out = dict(values)
     baskets = {name: (dict(spec) if isinstance(spec, dict) else spec)
@@ -116,16 +135,21 @@ def apply(values: Mapping[str, Any], result: DiscoveryResult,
         spec = dict(baskets.get(name) or {})
         spec["tickers"] = list(result.high_vol if name == "high_vol" else result.low_vol)
         baskets[name] = spec
+    if result.leveraged is not None:
+        spec = dict(baskets.get(leveraged_basket) or {})
+        spec["tickers"] = list(result.leveraged)
+        baskets[leveraged_basket] = spec
     out["baskets"] = baskets
     return out
 
 
 def write_baskets(path: str | Path, values: Mapping[str, Any], result: DiscoveryResult,
-                  rewrite: Iterable[str] = REWRITABLE) -> bool:
+                  rewrite: Iterable[str] = REWRITABLE,
+                  leveraged_basket: str = "leveraged") -> bool:
     """Atomic rewrite that keeps the file's leading comment block. Returns
     False when membership did not change. The caller must reload the manager."""
     path = Path(path)
-    new_values = apply(values, result, rewrite)
+    new_values = apply(values, result, rewrite, leveraged_basket)
     if new_values == values:
         return False
     try:

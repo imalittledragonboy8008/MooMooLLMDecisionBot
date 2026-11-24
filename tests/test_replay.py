@@ -291,7 +291,7 @@ def test_replay_entries_are_ranked_sized_and_inside_every_cap():
     assert report["min_cash_pct"] >= 0.15
     triggers = entry_triggers(replay)
     assert triggers
-    assert all(t["target_weight"] <= 0.08 + 1e-9 for t in triggers)
+    assert all(t["target_weight"] <= 0.12 + 1e-9 for t in triggers)
     assert all(t["sizing"]["headrooms"]["single_name"] >= -1e-9 for t in triggers)
     for fill in report["fill_detail"]:
         if fill["side"] != "buy":      # mechanical exits legitimately sell
@@ -303,7 +303,7 @@ def test_replay_entries_are_ranked_sized_and_inside_every_cap():
         anchor = decision.payload["trigger"]["triggers"][0]
         proposal = replay.store.latest("proposal", subject=decision.id)
         assert proposal.payload["target_weight"] == pytest.approx(anchor["target_weight"])
-        assert anchor["target_weight"] <= 0.08
+        assert anchor["target_weight"] <= 0.12
     # the agent asked for 50%; sizing anchored it down and logged the difference
     anchors = replay.store.query(type="extraction", limit=1000)
     anchored = [a.payload for a in anchors if a.payload.get("kind") == "entry_anchor"]
@@ -355,15 +355,15 @@ def test_replay_without_news_ranks_on_bars_alone():
 def test_compare_configs_logs_hashes_and_the_exact_changed_keys(tmp_path):
     bars = independent_bars()
     baseline = config_with()
-    candidate = config_with(leaderboard__sizing__risk_per_name_pct=0.005)
+    candidate = config_with(leaderboard__sizing__risk_per_name_pct=0.006)
     log = tmp_path / "comparisons.jsonl"
     report = compare_configs(bars, baseline=baseline, candidate=candidate,
                              news=news_at(sorted(bars), session_starts([DAY])[0]),
-                             label="risk-per-name 0.35% -> 0.5%", log_path=log,
+                             label="risk-per-name 0.5% -> 0.6%", log_path=log,
                              transport=ReplayTransport())
     assert report["config_hash"] == {"baseline": baseline.hash, "candidate": candidate.hash}
     assert report["changed_keys"] == {
-        "leaderboard.sizing.risk_per_name_pct": {"baseline": 0.0035, "candidate": 0.005}}
+        "leaderboard.sizing.risk_per_name_pct": {"baseline": 0.005, "candidate": 0.006}}
     assert report["logged_to"] == str(log)
     lines = log.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1
@@ -406,7 +406,13 @@ def test_correlation_spike_binds_cluster_caps_and_excess_goes_to_cash():
     days = [DAY, DAY + timedelta(days=1), DAY + timedelta(days=2)]
     bars = correlation_spike_bars(days)
     news = [n for start in session_starts(days) for n in news_at(sorted(bars), start)]
-    cfg = config_with(leaderboard__ceilings__high_vol=0.5)  # isolate the CLUSTER cap
+    # pin the pre-contest sizing so two names can fit under the 10% cluster cap;
+    # the contest profile deliberately fills a whole cluster with one name
+    cfg = config_with(leaderboard__ceilings__high_vol=0.5,
+                      leaderboard__sizing__risk_per_name_pct=0.0035,
+                      leaderboard__sizing__atr_stop_multiple=2.0,
+                      leaderboard__sizing__max_target_weight=0.08,
+                      leaderboard__caps__single_name_pct=0.08)
     report, replay = run_replay(bars, config=cfg, news=news)
 
     clusters = replay.store.query(type="correlation_snapshot", limit=10000)
@@ -449,7 +455,7 @@ def test_uncorrelated_names_are_not_cluster_capped():
     triggers = entry_triggers(replay)
     assert triggers
     assert all("cluster" not in t["sizing"]["headrooms"] for t in triggers)
-    assert all(t["target_weight"] <= 0.08 + 1e-9 for t in triggers)
+    assert all(t["target_weight"] <= 0.12 + 1e-9 for t in triggers)
     assert report["fills"] >= 1
 
 

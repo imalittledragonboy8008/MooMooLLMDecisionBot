@@ -36,7 +36,7 @@ from .store.store import EvidenceStore
 log = logging.getLogger(__name__)
 
 PRODUCER = "leaderboard"
-COMPONENTS = ("conformity", "news", "momentum")
+COMPONENTS = ("conformity", "news", "momentum", "trend")
 
 
 @dataclass(frozen=True)
@@ -75,10 +75,14 @@ class LeaderboardRow:
 
 
 def composite(components: Mapping[str, float | None], basket: str,
-              config: ConfigSnapshot) -> tuple[float | None, dict[str, float], list[str]]:
+              config: ConfigSnapshot, *,
+              weights_override: Mapping[str, float] | None = None
+              ) -> tuple[float | None, dict[str, float], list[str]]:
     """Basket-weighted mean over the components that actually scored. A missing
-    component renormalizes the weights; it never contributes a zero."""
-    weights = config.get(f"leaderboard.weights.{basket}", {}) or {}
+    component renormalizes the weights; it never contributes a zero. The
+    override lets a group zero a component for every row (trend all-or-nothing)."""
+    weights = (weights_override if weights_override is not None
+               else config.get(f"leaderboard.weights.{basket}", {}) or {})
     used: dict[str, float] = {}
     missing: list[str] = []
     parts: list[tuple[float, float]] = []
@@ -179,11 +183,14 @@ class Leaderboard:
     def _score_row(self, ticker: str, baskets: BasketSnapshot, now: datetime,
                    snapshot: PortfolioSnapshot | None,
                    spreads: Mapping[str, float | None],
-                   clusters: Mapping[str, str]) -> LeaderboardRow:
+                   clusters: Mapping[str, str], *,
+                   intraday: Mapping[str, Any] | None = None,
+                   trend_scale: float | None = None) -> LeaderboardRow:
         cfg = self._config
         basket = self.primary_basket(ticker, baskets) or "unassigned"
         ceiling = float(self._cfg(f"ceilings.{basket}", 0.0))
-        intraday = self._features.for_ticker(ticker, now=now)
+        intraday = intraday if intraday is not None else self._features.for_ticker(
+            ticker, now=now)
         bar_end = intraday.get("bar_end")
         bar = self._recorder.latest(ticker, now=now)
         info, price, addv = self._inputs(ticker, now, snapshot, bar)
@@ -214,15 +221,23 @@ class Leaderboard:
             return LeaderboardRow(**base, degraded=["ineligible"])
 
         news = self._news.for_ticker(ticker, now=now)
-        scored = score_components(ticker, basket, intraday, news, cfg)
+        scored = score_components(ticker, basket, intraday, news, cfg,
+                                  trend_scale=trend_scale)
+        # all-or-nothing: when the group lacks enough trend peers, the weight is
+        # zero for EVERY row, never renormalized per name inside the group
+        weights_cfg = cfg.get(f"leaderboard.weights.{basket}", {}) or {}
+        override = None
+        if float(weights_cfg.get("trend", 0.0)) > 0 and trend_scale is None:
+            override = {**weights_cfg, "trend": 0.0}
         raw, weights, missing = composite(
-            {"conformity": scored.conformity, "news": scored.news, "momentum": scored.momentum},
-            basket, cfg)
+            {"conformity": scored.conformity, "news": scored.news,
+             "momentum": scored.momentum, "trend": scored.trend},
+            basket, cfg, weights_override=override)
         degraded = list(scored.degraded) + [f"composite:{m}" for m in missing]
         detail = dict(scored.detail)
         detail["composite"] = {"raw": raw, "weights": weights, "missing": missing}
         common = dict(base, components={"conformity": scored.conformity, "news": scored.news,
-                                        "momentum": scored.momentum},
+                                        "momentum": scored.momentum, "trend": scored.trend},
                       weights=weights, detail=detail,
                       blocked=news.blocked or scored.basket_disabled,
                       block_reason=("negative news block" if news.blocked
@@ -240,6 +255,33 @@ class Leaderboard:
             degraded.append("smoothing_window")
         return LeaderboardRow(**common, raw_score=raw, score=smoothed, degraded=degraded)
 
+    def _trend_scales(self, payloads: Mapping[str, Mapping[str, Any]],
+                      baskets: BasketSnapshot) -> dict[tuple[str, str | None], float]:
+        """Scale = multiple x cross-sectional stdev of ret/sigma per (basket,
+        regime). A group with fewer than `trend.min_peers` trend-present names
+        gets no scale, which zeroes the trend weight for the whole group."""
+        min_peers = int(self._cfg("trend.min_peers", 3))
+        multiple = float(self._cfg("trend.scale_stdev_multiple", 2.0))
+        groups: dict[tuple[str, str | None], list[float]] = {}
+        for ticker, payload in payloads.items():
+            basket = self.primary_basket(ticker, baskets)
+            if basket is None:
+                continue
+            weights = self._config.get(f"leaderboard.weights.{basket}", {}) or {}
+            if float(weights.get("trend", 0.0)) <= 0:
+                continue
+            ratio = (payload.get("features") or {}).get("trend_ratio")
+            if isinstance(ratio, (int, float)):
+                groups.setdefault((basket, payload.get("regime")), []).append(float(ratio))
+        out: dict[tuple[str, str | None], float] = {}
+        for key, ratios in groups.items():
+            if len(ratios) < min_peers:
+                continue
+            scale = multiple * statistics.pstdev(ratios)
+            if scale > 0:
+                out[key] = scale
+        return out
+
     def refresh(self, *, now: datetime | None = None,
                 snapshot: PortfolioSnapshot | None = None,
                 spreads: Mapping[str, float | None] | None = None,
@@ -250,8 +292,17 @@ class Leaderboard:
         baskets = self._baskets.current()
         spreads = spreads or {}
         clusters = clusters or {}
-        rows = [self._score_row(t, baskets, now, snapshot, spreads, clusters)
-                for t in baskets.tickers()]
+        # one feature read per ticker, then the cross-sectional trend scale, so
+        # every row in a (basket, regime) group shares the same comparison base
+        intraday = {t: self._features.for_ticker(t, now=now) for t in baskets.tickers()}
+        scales = self._trend_scales(intraday, baskets)
+        rows = []
+        for ticker in baskets.tickers():
+            basket = self.primary_basket(ticker, baskets) or "unassigned"
+            rows.append(self._score_row(
+                ticker, baskets, now, snapshot, spreads, clusters,
+                intraday=intraday[ticker],
+                trend_scale=scales.get((basket, intraday[ticker].get("regime")))))
 
         top_n = int(self._cfg("entry.top_n", 5))
         needed = int(self._cfg("entry.consecutive_bars", 2))
@@ -344,7 +395,7 @@ def summary(rows: list[LeaderboardRow], *, now: datetime | None = None) -> str:
 def format_table(rows: list[LeaderboardRow], *, limit: int = 25) -> str:
     """Read-only CLI view. Every number the operator needs to audit a rank."""
     header = (f"{'TICKER':<7}{'BASKET':<11}{'RK':>3}{'PCTL':>7}{'SCORE':>7}{'RAW':>7}"
-              f"{'C/N/M':>13}{'PERS':>5}{'AGE_s':>7}{'SPR_bp':>8}{'ADDV_M':>9}"
+              f"{'C/N/M/T':>17}{'PERS':>5}{'AGE_s':>7}{'SPR_bp':>8}{'ADDV_M':>9}"
               f" {'SECTOR':<14} {'CLUSTER':<10} STATE")
     lines = [header, "-" * len(header)]
     for row in rows[:limit]:
@@ -359,7 +410,7 @@ def format_table(rows: list[LeaderboardRow], *, limit: int = 25) -> str:
             f"{row.percentile if row.percentile is not None else 0.0:>7.1f}"
             f"{row.score if row.score is not None else 0.0:>7.1f}"
             f"{row.raw_score if row.raw_score is not None else 0.0:>7.1f}"
-            f"{comp:>13}{row.persistence:>5}"
+            f"{comp:>17}{row.persistence:>5}"
             f"{row.score_age_seconds if row.score_age_seconds is not None else -1:>7.0f}"
             f"{row.spread_bps if row.spread_bps is not None else -1:>8.1f}"
             f"{(row.addv_usd or 0.0) / 1e6:>9.1f}"

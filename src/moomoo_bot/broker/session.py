@@ -169,6 +169,13 @@ class BrokerSession:
     def screen_us_stocks(self, **kwargs) -> list[ScreenRow]:
         return self._call("quote", "screen_us_stocks", **kwargs)
 
+    @property
+    def leveraged_universe_available(self) -> bool:
+        return callable(getattr(self._t, "leveraged_etf_universe", None))
+
+    def leveraged_etf_universe(self, **kwargs) -> list[str]:
+        return self._call("quote", "leveraged_etf_universe", **kwargs)
+
     # -- intraday bars (plan P1) ----------------------------------------------------
 
     def get_cur_bars(self, ticker: str, num: int = 30, *, autype: int = 1,

@@ -246,8 +246,12 @@ class BarRecorder:
         now = now or self._now()
         recs = self._store.query(type="bar", subject=ticker, since=since,
                                  until=until or now, limit=limit)
+        autype = self.autype
         by_end: dict[datetime, Bar] = {}
         for rec in recs:
+            # a differently-adjusted series must never mix into one window
+            if int(rec.payload.get("autype", autype)) != autype:
+                continue
             bar = bar_from_payload(rec.payload)
             if bar.end <= now and bar.completed:
                 by_end[bar.end] = bar

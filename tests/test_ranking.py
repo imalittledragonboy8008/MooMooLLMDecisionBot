@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import statistics
 from dataclasses import replace
 from datetime import timedelta
 
@@ -19,7 +20,7 @@ import pytest
 import yaml
 
 from helpers import (DAY, REPO_ROOT, Clock, add_news, bar, config_with, fake_session,
-                     real_config, session_bars, store)
+                     session_bars, store)
 from moomoo_bot.bars import BarRecorder, bar_record_id
 from moomoo_bot.baskets import BasketManager
 from moomoo_bot.broker.fake import FakeBroker
@@ -32,9 +33,14 @@ from moomoo_bot.portfolio import PortfolioSnapshot
 from moomoo_bot.ranking import (COMPONENTS, Leaderboard, composite, consecutive_top,
                                 format_table, latest_rows, smooth, summary)
 from moomoo_bot.scoring import NewsVelocity
+from moomoo_bot.scoring.normalize import signed_unit, to_100
 from moomoo_bot.store.store import EvidenceStore
 
 NOW = DAY.replace(hour=11, minute=15)  # midday regime, bars already complete
+
+# The stub below has no closed-session history, so these cases pin the pre-trend
+# stock mix explicitly; the shipped trend weights are covered in test_sizing.
+LEGACY_STOCK_WEIGHTS = {"conformity": 0.455, "momentum": 0.545}
 
 BASKETS = {
     "version": 1,
@@ -75,9 +81,11 @@ def composite_of(s: float) -> float:
 class StubFeatures:
     """IntradayFeatures.compute's payload shape, driven by one strength knob."""
 
-    def __init__(self, strengths: dict[str, float] | None = None, bar_end=NOW):
+    def __init__(self, strengths: dict[str, float] | None = None, bar_end=NOW,
+                 trend: dict[str, float] | None = None):
         self.strengths = dict(STRENGTH if strengths is None else strengths)
         self.bar_end = bar_end
+        self.trend = dict(trend or {})
 
     def for_ticker(self, ticker: str, *, now=None, limit: int = 400) -> dict:
         now = now or self.bar_end
@@ -88,7 +96,7 @@ class StubFeatures:
             "rvol": 1.0 + s * 1.5,
             "roc": {"1": s * 0.01, "2": s * 0.01, "3": s * 0.01},
             "vol_profile": {}, "last_close": 100.0, "bar_volume": 1_000_000.0,
-            "session_bar_count": 3,
+            "session_bar_count": 3, "trend_ratio": self.trend.get(ticker),
         }
         return {"ticker": ticker, "as_of": to_utc_iso(now),
                 "bar_end": to_utc_iso(self.bar_end),
@@ -123,9 +131,9 @@ def seed_bars(recorder, tickers, now, *, volume=1_000_000.0):
 
 
 def make_env(tmp_path, *, cfg=None, baskets=None, strengths=None, now=NOW,
-             real_features=False, path=None, seed=True):
+             real_features=False, path=None, seed=True, trend=None):
     st = EvidenceStore(path) if path is not None else store()
-    cfg = cfg or config_with()
+    cfg = cfg or config_with(leaderboard__weights__high_vol=LEGACY_STOCK_WEIGHTS)
     bpath = tmp_path / "baskets.yaml"
     bpath.write_text(yaml.safe_dump(baskets or BASKETS, sort_keys=False), encoding="utf-8")
     manager = BasketManager(bpath)
@@ -136,7 +144,7 @@ def make_env(tmp_path, *, cfg=None, baskets=None, strengths=None, now=NOW,
     if seed:
         seed_bars(recorder, tickers, clock())
     features = (IntradayFeatures(cfg, recorder, now=clock) if real_features
-                else StubFeatures(strengths, bar_end=clock()))
+                else StubFeatures(strengths, bar_end=clock(), trend=trend))
     alerts: list[str] = []
     board = Leaderboard(st, cfg, manager, recorder, features,
                         NewsVelocity(st, cfg, now=clock), now=clock, alert=alerts.append)
@@ -177,25 +185,28 @@ def cli_module():
 
 
 def test_composite_renormalizes_over_the_components_that_scored():
+    cfg = config_with(leaderboard__weights__high_vol=LEGACY_STOCK_WEIGHTS)
     raw, used, missing = composite({"conformity": 80.0, "news": None, "momentum": 40.0},
-                                   "high_vol", real_config())
-    assert missing == ["news"]
+                                   "high_vol", cfg)
+    assert missing == ["news", "trend"]
     assert used == {"conformity": 0.455, "momentum": 0.545}
     assert raw == pytest.approx((80 * 0.455 + 40 * 0.545) / 1.0)
 
 
 def test_composite_is_none_when_nothing_scored():
-    raw, used, missing = composite(dict.fromkeys(COMPONENTS), "high_vol", real_config())
+    cfg = config_with(leaderboard__weights__high_vol=LEGACY_STOCK_WEIGHTS)
+    raw, used, missing = composite(dict.fromkeys(COMPONENTS), "high_vol", cfg)
     assert raw is None and used == {}
     assert missing == list(COMPONENTS)
 
 
 def test_zero_weight_component_is_dropped_not_averaged_in():
-    cfg = config_with(leaderboard__weights__high_vol__news=0.0)
+    cfg = config_with(leaderboard__weights__high_vol={"conformity": 0.0, "news": 0.0,
+                                                      "momentum": 0.0})
     raw, used, missing = composite({"conformity": 80.0, "news": 100.0, "momentum": 40.0},
                                    "high_vol", cfg)
-    assert missing == [] and "news" not in used
-    assert raw == pytest.approx((80 * 0.455 + 40 * 0.545) / 1.0)
+    assert missing == ["trend"] and "news" not in used
+    assert raw is None and used == {}
 
 
 def test_smooth_median_and_ema():
@@ -231,9 +242,27 @@ def test_ranks_and_percentiles_are_within_basket(tmp_path):
     assert all(r.regime == "midday" for r in rows if r.score is not None)
 
 
+def test_trend_weight_is_group_all_or_nothing(tmp_path):
+    ratios = {"NVDA": 2.0, "AMD": 1.0, "TSLA": 0.0, "MU": -1.0}
+    env = make_env(tmp_path, cfg=config_with(), trend=ratios)
+    rows = by_ticker(refresh(env))
+    scale = 2.0 * statistics.pstdev(list(ratios.values()))
+    for ticker, ratio in ratios.items():
+        assert rows[ticker].components["trend"] == pytest.approx(
+            to_100(signed_unit(ratio, scale)))
+    assert rows["SPY"].components["trend"] is None        # ETFs keep the intraday mix
+    # only two trend-present peers: no scale, trend weight zero for the WHOLE group
+    thin = make_env(tmp_path, cfg=config_with(), trend={"NVDA": 2.0, "AMD": 1.0})
+    rows = by_ticker(refresh(thin))
+    assert all(rows[t].components["trend"] is None and "trend" not in rows[t].weights
+               for t in ORDER)
+    assert "trend_group" in rows["NVDA"].detail["trend"]["degraded"]
+
+
 def test_only_the_top_five_are_flagged(tmp_path):
     rows = refresh(make_env(tmp_path, cfg=config_with(leaderboard__entry__top_n=5)))
-    assert sorted(r.ticker for r in rows if r.top_n) == sorted(ORDER[:5] + ["SPY", "QQQ"])
+    assert sorted(r.ticker for r in rows if r.top_n) == sorted(
+        ORDER[:5] + ["SPY", "QQQ", "TQQQ"])
     tail = by_ticker(rows)
     assert tail["AVGO"].rank == 6 and not tail["AVGO"].top_n
     assert tail["PLTR"].rank == 7 and not tail["PLTR"].top_n
@@ -253,7 +282,8 @@ def test_two_consecutive_bars_make_the_top_five_entry_ready(tmp_path):
     advance(env)
     rows = refresh(env)
     ready = [r for r in rows if r.entry_ready]
-    assert sorted(r.ticker for r in ready) == sorted(ORDER[:5] + ["SPY", "QQQ"])
+    assert sorted(r.ticker for r in ready) == sorted(
+        ORDER[:5] + ["SPY", "QQQ", "TQQQ"])
     assert all(r.persistence == 2 for r in ready)
     assert all(not r.blocked and r.eligible for r in ready)
 
@@ -296,19 +326,21 @@ def test_blocked_top_five_leaves_a_hole(tmp_path):
 
 
 def test_rank_six_is_never_promoted_into_a_blocked_slot(tmp_path):
-    # the leveraged profile is stubbed: with a non-zero ceiling these names score
-    # and rank, but every one of them is blocked from entry
+    # every leveraged name is blocked by news: the sixth never inherits a slot
+    leveraged = ["TQQQ", "SOXL", "UPRO", "SPXL", "TNA", "LABU"]
     baskets = {**BASKETS, "baskets": {
-        **BASKETS["baskets"],
-        "leveraged": {"tickers": ["TQQQ", "SOXL", "UPRO", "SPXL", "TNA", "LABU"]}}}
+        **BASKETS["baskets"], "leveraged": {"tickers": leveraged}}}
     env = make_env(tmp_path, baskets=baskets,
                    cfg=config_with(leaderboard__ceilings__leveraged=0.10,
                                    leaderboard__entry__top_n=5))
+    for ticker in leveraged:
+        add_news(env.store, f"{ticker} warns on guidance", ticker=ticker,
+                 source="sec_filing", sentiment="bearish", now=env.clock())
     refresh(env)
     advance(env)
     rows = [r for r in refresh(env) if r.basket == "leveraged"]
     assert len(rows) == 6
-    assert all(r.blocked and r.block_reason == "basket disabled" for r in rows)
+    assert all(r.blocked and r.block_reason == "negative news block" for r in rows)
     assert all(r.score is not None and r.rank is not None for r in rows)
     assert sorted(r.rank for r in rows if r.top_n) == [1, 2, 3, 4, 5]
     assert not any(r.entry_ready for r in rows)
@@ -331,7 +363,8 @@ def test_ineligible_name_has_no_score_and_consumes_no_rank(tmp_path):
 
 
 def test_leveraged_basket_is_disabled_by_ceiling_zero(tmp_path):
-    rows = by_ticker(refresh(make_env(tmp_path)))
+    env = make_env(tmp_path, cfg=config_with(leaderboard__ceilings__leveraged=0.0))
+    rows = by_ticker(refresh(env))
     tqqq = rows["TQQQ"]
     assert not tqqq.eligible
     assert tqqq.eligibility_reason == "basket disabled (ceiling 0)"
@@ -386,7 +419,9 @@ def test_three_bar_median_smoothing(tmp_path):
 
 
 def test_ema_smoothing_is_config_selectable(tmp_path):
-    env = make_env(tmp_path, cfg=config_with(leaderboard__smoothing__method="ema"))
+    env = make_env(tmp_path, cfg=config_with(
+        leaderboard__smoothing__method="ema",
+        leaderboard__weights__high_vol=LEGACY_STOCK_WEIGHTS))
     for i, strength in enumerate((0.9, 0.2, 0.6)):
         if i:
             advance(env)
@@ -404,7 +439,7 @@ def test_no_composite_when_every_weight_is_zero(tmp_path):
     assert nvda.eligible
     assert nvda.raw_score is None and nvda.score is None and nvda.rank is None
     assert "no_composite" in nvda.degraded
-    assert nvda.detail["composite"] == {"raw": None, "weights": {}, "missing": []}
+    assert nvda.detail["composite"] == {"raw": None, "weights": {}, "missing": ["trend"]}
 
 
 def test_primary_basket_is_the_first_in_config_order(tmp_path):
@@ -516,7 +551,7 @@ def test_summary_reports_ranks_ready_and_blocked(tmp_path):
     text = summary(refresh(env), now=env.clock())
     assert "NVDA#" in text and "blocked=NVDA" in text
     assert "ready=AMD,GOOGL,MU,TSLA" in text
-    assert "leveraged:" in text and "ineligible=1" in text
+    assert "leveraged:" in text and "TQQQ" in text
     assert summary([]) == "leaderboard  — empty"
 
 
@@ -532,7 +567,7 @@ def test_table_shows_every_audit_column(tmp_path):
     nvda_line = [ln for ln in table.splitlines() if ln.startswith("NVDA")][0]
     assert "ready" in nvda_line
     tqqq_line = [ln for ln in table.splitlines() if ln.startswith("TQQQ")][0]
-    assert "ineligible" in tqqq_line and "basket disabled (ceiling 0)" in tqqq_line
+    assert "leveraged" in tqqq_line and "ready" in tqqq_line
     assert format_table(rows, limit=2).endswith("... 8 more rows")
 
 
@@ -580,7 +615,7 @@ def test_real_features_and_bars_produce_a_ranked_board(tmp_path):
                                                  step=0.05 * (i + 1)), now=env.clock())
     rows = refresh(env)
     scored = [r for r in rows if r.score is not None]
-    assert len(scored) == 9  # TQQQ is disabled by ceiling 0
+    assert len(scored) == 10  # all four baskets are live
     assert all(r.rank is not None and r.percentile is not None for r in scored)
     assert all(r.detail["features"]["session_bar_count"] == 26 for r in scored)
     assert all(r.regime == "close" for r in scored)

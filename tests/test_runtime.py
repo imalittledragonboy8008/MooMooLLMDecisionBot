@@ -989,6 +989,42 @@ def test_dream_runs_once_per_et_day_only_before_the_open(env):
         "cutoff": wednesday.replace(hour=8, minute=10)}]
 
 
+# -- leveraged basket discovery -----------------------------------------------------
+
+
+def test_discovery_rewrites_the_leveraged_basket_from_the_plate(env):
+    rows = [ScreenRow("AAPL", turnover_usd=9e9, range_pct=1.2),
+            ScreenRow("XYZ", turnover_usd=8e9, range_pct=3.5),
+            ScreenRow("KO", turnover_usd=6e9, range_pct=0.8)]
+    plate = ["TQQQ", "SOXL", "UPRO", "SPXL", "TNA"]
+    cfg = config_with(universe__tickers=TICKERS, discovery__active_names=3,
+                      discovery__min_candidates=3)
+    rt = make_runtime(env, config=cfg, screener=lambda **kw: rows,
+                      leveraged_screener=lambda **kw: plate)
+
+    out = rt.tick()["discovery"]
+    assert out["leveraged"] == plate
+    assert list(env.baskets.current().baskets["leveraged"]) == plate
+    assert any("leveraged: TQQQ" in m for m in rt.notifier.sent)
+
+
+def test_a_thin_leveraged_plate_keeps_the_last_list_but_updates_stocks(env):
+    before = list(env.baskets.current().baskets.get("leveraged", ()))
+    rows = [ScreenRow("AAPL", turnover_usd=9e9, range_pct=1.2),
+            ScreenRow("XYZ", turnover_usd=8e9, range_pct=3.5),
+            ScreenRow("KO", turnover_usd=6e9, range_pct=0.8)]
+    cfg = config_with(universe__tickers=TICKERS, discovery__active_names=3,
+                      discovery__min_candidates=3)
+    rt = make_runtime(env, config=cfg, screener=lambda **kw: rows,
+                      leveraged_screener=lambda **kw: ["TQQQ"])
+
+    out = rt.maybe_discover(now=env.clock())
+    assert out["leveraged"] is None and out["leveraged_error"]
+    assert out["active"] == ["AAPL", "KO", "XYZ"]      # the stock half still lands
+    assert list(env.baskets.current().baskets.get("leveraged", ())) == before
+    assert any("leveraged ETF scan failed" in a for a in env.alerts)
+
+
 def test_build_live_wires_the_configured_rate_limits(tmp_path, monkeypatch):
     import moomoo_bot.runtime as runtime_mod
 

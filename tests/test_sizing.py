@@ -1,8 +1,10 @@
 """P6 tests: the sizing arithmetic, every cap in the stack, the percentile bands,
 and the hand-off into the EXISTING competition wall.
 
-Hand-computable numbers with the shipped config (risk_per_name 0.0035, ATR x2,
-max_target 0.08, multipliers 1.25/1.00/0.75/0, slippage 5bps, edge capture 0.5):
+Hand-computable numbers with the baseline risk profile (risk_per_name 0.0035,
+ATR x2, max_target 0.08), pinned below so arithmetic stays readable; the shipped
+contest profile is asserted in test_shipped_config_is_the_five_day_contest_profile.
+Multipliers 1.25/1.00/0.75/0, slippage 5bps, edge capture 0.5:
 
     price 100, ATR 4  -> stop 0.08 -> base 0.04375
         p95 x1.25 = 0.0546875   p75 x1.00 = 0.04375   p50 x0.75 = 0.0328125
@@ -33,7 +35,10 @@ from moomoo_bot.sizing import (ADD_FLOOR_PERCENTILE, EXIT_REVIEW_PERCENTILE,
 from moomoo_bot.validation import ProposalValidator
 from test_correlation import evidence_item, proposal
 
-CFG = real_config()
+CFG = config_with(leaderboard__sizing__risk_per_name_pct=0.0035,
+                  leaderboard__sizing__atr_stop_multiple=2.0,
+                  leaderboard__sizing__max_target_weight=0.08,
+                  leaderboard__caps__single_name_pct=0.08)
 BASKET_MGR = BasketManager(BASKETS_PATH)
 BASKETS = BASKET_MGR.current()
 HIGH_VOL = ("NVDA", "AMD", "TSLA", "MU", "GOOGL")
@@ -58,6 +63,19 @@ def ctx(**over) -> SizingContext:
     (70.0, 1.00), (89.9, 1.00), (90.0, 1.25), (100.0, 1.25)])
 def test_rank_multiplier_band_edges(percentile, expected):
     assert rank_multiplier(percentile, CFG) == pytest.approx(expected)
+
+
+def test_shipped_config_is_the_five_day_contest_profile():
+    cfg = real_config()
+    assert cfg.get("leaderboard.sizing.risk_per_name_pct") == pytest.approx(0.005)
+    assert cfg.get("leaderboard.sizing.atr_stop_multiple") == pytest.approx(2.5)
+    assert cfg.get("leaderboard.sizing.max_target_weight") == pytest.approx(0.12)
+    assert cfg.get("leaderboard.caps.single_name_pct") == pytest.approx(0.12)
+    assert sum(cfg.get("leaderboard.ceilings", {}).values()) == pytest.approx(0.85)
+    weights = cfg.get("leaderboard.weights.high_vol", {})
+    assert weights.get("trend") == pytest.approx(0.35)
+    assert weights.get("momentum") == pytest.approx(0.40)
+    assert weights.get("conformity") == pytest.approx(0.25)
 
 
 def test_rank_multiplier_table_is_config_driven():
@@ -140,7 +158,7 @@ def test_cost_reserve_is_spread_plus_both_legs_of_slippage():
 # -- headrooms ----------------------------------------------------------------
 
 
-def test_default_headrooms_are_the_shipped_caps():
+def test_default_headrooms_are_the_configured_caps():
     rooms = headrooms(ctx(), CFG)
     assert rooms["single_name"] == pytest.approx(0.08)
     assert rooms["bot_position"] == pytest.approx(0.25)
@@ -659,6 +677,8 @@ def test_competition_single_stock_cap_is_the_outer_bound(monkeypatch):
     loose = config_with(leaderboard__caps__single_name_pct=0.60,
                         leaderboard__sizing__max_target_weight=0.60,
                         leaderboard__ceilings__high_vol=0.60,
+                        leaderboard__sizing__risk_per_name_pct=0.0035,
+                        leaderboard__sizing__atr_stop_multiple=2.0,
                         risk__max_position_pct=0.60)
     env = wall_env(monkeypatch, config=loose)
     decision = size_position(sized_ctx(env, atr=1.0, atr_pct=0.01, basket_ceiling=0.60), loose)

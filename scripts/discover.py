@@ -2,8 +2,8 @@
 
 Reuses the runtime's screener request and selection logic, so what this prints
 is exactly what the next runtime discovery would write. `--apply` rewrites
-low_vol/high_vol in baskets.yaml; a running bot hot-adopts the file on its next
-tick. No orders, no strategy state.
+low_vol/high_vol/leveraged in baskets.yaml; a running bot hot-adopts the file
+on its next tick. No orders, no strategy state.
 
 Usage:
     uv run python scripts/discover.py
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -22,14 +23,16 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 from moomoo_bot.baskets import BasketManager, resolve_baskets_path  # noqa: E402
 from moomoo_bot.broker import BrokerError, BrokerSession, build_transport  # noqa: E402
 from moomoo_bot.config import DEFAULT_SECRETS_PATH, ConfigManager, Secrets  # noqa: E402
-from moomoo_bot.discovery import REWRITABLE, select, write_baskets  # noqa: E402
+from moomoo_bot.discovery import (REWRITABLE, select, select_leveraged,  # noqa: E402
+                                  write_baskets)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Universe discovery (read-only preview)")
     parser.add_argument("--config", default=str(REPO_ROOT / "config" / "config.yaml"))
     parser.add_argument("--secrets", default=str(DEFAULT_SECRETS_PATH))
-    parser.add_argument("--apply", action="store_true", help="rewrite low_vol/high_vol")
+    parser.add_argument("--apply", action="store_true",
+                        help="rewrite low_vol/high_vol/leveraged")
     args = parser.parse_args(argv)
 
     cfg = ConfigManager(args.config).current()
@@ -59,6 +62,23 @@ def main(argv: list[str] | None = None) -> int:
             high_vol_share=float(cfg.get("discovery.high_vol_share", 0.5)),
             min_candidates=int(cfg.get("discovery.min_candidates", 15)),
             fixed=fixed, held=held, current=membership)
+        lev_cfg = cfg.get("discovery.leveraged", {}) or {}
+        lev_basket = str(lev_cfg.get("basket", "leveraged"))
+        lev_names = int(lev_cfg.get("names", 5))
+        if (result is not None and session.leveraged_universe_available
+                and bool(lev_cfg.get("enabled", False)) and lev_names > 0):
+            try:
+                universe = session.leveraged_etf_universe(
+                    direction=int(lev_cfg.get("direction", 1)),
+                    multiple=int(lev_cfg.get("multiple", 3000)), limit=lev_names)
+                leveraged = select_leveraged(
+                    universe, names=lev_names,
+                    held=held & set(current.baskets.get(lev_basket, ())))
+            except BrokerError as exc:
+                leveraged = None
+                print(f"leveraged ETF scan failed: {exc} — keeping the current "
+                      f"{lev_basket} list")
+            result = replace(result, leveraged=leveraged)
     except BrokerError as exc:
         print(f"discovery failed: {exc}")
         return 2
@@ -69,6 +89,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"screener returned {len(rows)} rows — below min_candidates; nothing to do")
         return 2
     print(result.summary("preview"))
+    if result.leveraged is not None:
+        print(f"leveraged ({lev_basket}): {', '.join(result.leveraged) or 'none'}")
     print(f"{'TICKER':<8}{'BASKET':<10}{'TURNOVER_M':>11}{'RANGE_%':>9}{'PRICE':>9}{'MCAP_B':>9}")
     by_ticker = {row.ticker: row for row in rows}
     for ticker in result.active:
@@ -84,7 +106,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.apply:
         print(f"\ndry run — pass --apply to rewrite {baskets.path}")
         return 0
-    changed = write_baskets(baskets.path, current.values, result, rewrite=rewrite)
+    changed = write_baskets(baskets.path, current.values, result, rewrite=rewrite,
+                            leveraged_basket=lev_basket)
     baskets.reload()
     print(("rewrote " if changed else "unchanged ") + str(baskets.path))
     return 0
