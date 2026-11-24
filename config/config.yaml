@@ -225,7 +225,7 @@ execution:
     slippage_bps: 5.0
 
 budgets:
-  daily_token_budget: 2000000
+  daily_token_budget: 4000000       # ≈200 QCA credits/day at the ~19-20k tokens/credit rate
   monthly_token_budget: 30000000
   # The daily allowance restarts at this operator-local time (see
   # notifications.operator_timezone), just before the US open, so the session
