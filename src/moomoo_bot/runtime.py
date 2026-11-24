@@ -235,7 +235,7 @@ class Runtime:
         self.news = NewsVelocity(store, cfg, now=now, risk_sink=self.risk)
         self.features = IntradayFeatures(cfg, self.recorder, calendar=self.calendar, now=now)
         self.mechanical = MechanicalExits(store, cfg, self.portfolio, self.execution,
-                                          self.features, calendar=self.calendar,
+                                          calendar=self.calendar,
                                           now=now, alert=self._alert)
         self.correlation = CorrelationEngine(store, cfg, self.baskets, self.recorder, now=now)
         self.leaderboard = Leaderboard(store, cfg, self.baskets, self.recorder,

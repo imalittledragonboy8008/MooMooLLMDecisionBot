@@ -21,7 +21,7 @@ from moomoo_bot.orchestrator import (Orchestrator, entry_review_deadline,
                                      horizon_review_deadline)
 from moomoo_bot.portfolio import PortfolioState
 from moomoo_bot.store.decision_log import append_transition, create_decision, current_state
-from moomoo_bot.store.schemas import TERMINAL_DECISION_STATES, SchemaError
+from moomoo_bot.store.schemas import TERMINAL_DECISION_STATES, SchemaError, Thesis
 from moomoo_bot.store.store import EvidenceStore
 from moomoo_bot.triggers import CycleInput, TriggerEngine
 from moomoo_bot.validation import ProposalValidator
@@ -422,12 +422,105 @@ def test_renewal_keeps_the_first_entry_atr(env):
     assert thesis.payload["entry_atr"] == pytest.approx(2.4)
 
 
+def seed_old_thesis(store, clock, *, status="invalidated", entry_atr=3.0):
+    thesis = Thesis(ticker="NVDA", thesis_text="older thesis", assumptions=[],
+                    supporting_evidence_ids=[], invalidation_conditions=["demand falls"],
+                    horizon="days", status=status,
+                    invalidated_by="demand falls" if status == "invalidated" else None,
+                    review_by=(clock() + timedelta(days=2)).isoformat(),
+                    entry_atr=entry_atr)
+    return store.append("thesis", thesis.to_payload(), producer="test",
+                        subject="NVDA", recorded_at=clock())
+
+
+def test_fresh_entry_uses_its_own_atr_not_an_older_anchor(env):
+    e = env
+    seed_old_thesis(e["store"], e["clock"])
+    cycle = CycleInput(cycle_id="c-entry", ticker="NVDA", lane="fast",
+                       interpretation_ids=[e["iid"]], source_item_ids=[e["sid"]],
+                       triggers=[{"kind": "leaderboard_entry", "rank": 1, "atr": 2.4}])
+    e["orch"].run(cycle)
+    assert e["store"].latest("thesis", subject="NVDA").payload["entry_atr"] == \
+        pytest.approx(2.4)
+
+
+def test_renewal_of_a_bought_name_does_not_scan_an_older_anchor(env):
+    e = env
+    seed_old_thesis(e["store"], e["clock"])
+    e["orch"].run(e["cycle"])  # buys with no ATR trigger → null anchor
+    # the buy's order is written after its thesis: the old 3.0 must not leak in
+    assert e["store"].latest("thesis", subject="NVDA").payload["entry_atr"] is None
+    e["engine"].drain()
+    e["portfolio"].refresh()
+    e["transport"].prop = proposal(e["iid"], action="hold", target=0.10, horizon="days")
+    renew = CycleInput(cycle_id="c-renew", ticker="NVDA", lane="slow",
+                       interpretation_ids=[e["iid"]], source_item_ids=[e["sid"]],
+                       triggers=[{"kind": "horizon_review"}])
+    e["orch"].run(renew)
+    # the latest buy epoch owns the backfill; an older 3.0 must not leak in
+    assert e["store"].latest("thesis", subject="NVDA").payload["entry_atr"] is None
+
+
+def test_renewal_of_a_carried_position_recovers_its_anchor(env):
+    e = env
+    seed_position(e)  # position exists without a bot buy order
+    seed_old_thesis(e["store"], e["clock"])
+    e["clock"].advance(60)
+    e["store"].append(
+        "thesis",
+        Thesis(ticker="NVDA", thesis_text="carried", assumptions=[],
+               supporting_evidence_ids=[], invalidation_conditions=["demand falls"],
+               horizon="days", status="active",
+               review_by=(e["clock"]() + timedelta(days=1)).isoformat(),
+               entry_atr=None).to_payload(),
+        producer="test", subject="NVDA", recorded_at=e["clock"]())
+    e["transport"].prop = proposal(e["iid"], action="hold", target=0.10, horizon="days")
+    renew = CycleInput(cycle_id="c-carried", ticker="NVDA", lane="slow",
+                       interpretation_ids=[e["iid"]], source_item_ids=[e["sid"]],
+                       triggers=[{"kind": "horizon_review"}])
+    e["orch"].run(renew)
+    assert e["store"].latest("thesis", subject="NVDA").payload["entry_atr"] == \
+        pytest.approx(3.0)
+
+
 def test_thesis_stores_horizon_review_deadline(env):
     e = env
     e["orch"].run(e["cycle"])
     thesis = e["store"].latest("thesis", subject="NVDA")
     assert thesis.payload["horizon"] == "weeks"
     assert parse_utc(thesis.payload["review_by"]) == e["clock"]() + timedelta(days=4)
+
+
+def test_reentry_after_a_full_exit_uses_the_new_entry_atr(env):
+    e = env
+    entry = CycleInput(cycle_id="c-entry-1", ticker="NVDA", lane="fast",
+                       interpretation_ids=[e["iid"]], source_item_ids=[e["sid"]],
+                       triggers=[{"kind": "leaderboard_entry", "rank": 1, "atr": 2.4}])
+    e["orch"].run(entry)
+    e["engine"].drain()
+    e["portfolio"].refresh()
+    assert e["store"].latest("thesis", subject="NVDA").payload["entry_atr"] == \
+        pytest.approx(2.4)
+
+    e["transport"].prop = proposal(e["iid"], action="sell", target=0.0)
+    e["transport"].revised = proposal(e["iid"], action="sell", target=0.0)
+    e["orch"].run(CycleInput(cycle_id="c-exit", ticker="NVDA", lane="slow",
+                             interpretation_ids=[e["iid"]], source_item_ids=[e["sid"]],
+                             triggers=[{"kind": "scheduled_review"}]))
+    e["engine"].drain()
+    e["portfolio"].refresh()
+    assert all(p.quantity == 0 for p in e["portfolio"].snapshot().positions
+               if p.ticker == "NVDA")
+
+    e["transport"].prop = proposal(e["iid"], action="buy", target=0.10)
+    e["transport"].revised = None
+    reentry = CycleInput(cycle_id="c-entry-2", ticker="NVDA", lane="fast",
+                         interpretation_ids=[e["iid"]], source_item_ids=[e["sid"]],
+                         triggers=[{"kind": "leaderboard_entry", "rank": 1, "atr": 1.0}])
+    e["orch"].run(reentry)
+    # the thesis left active by the completed round-trip must not anchor this epoch
+    assert e["store"].latest("thesis", subject="NVDA").payload["entry_atr"] == \
+        pytest.approx(1.0)
 
 
 def test_horizon_review_fires_once_and_hold_renews(env):
@@ -472,7 +565,8 @@ def test_horizon_review_bypasses_research_cooldown(env):
     assert e["orch"]._cooldown_reason(cycle, now, 900.0, False) is None
 
 
-def _abandon_horizon_cycle(e, ticker="NVDA", proposal_record=False):
+def _abandon_horizon_cycle(e, ticker="NVDA", proposal_record=False,
+                           budget_killed=False):
     """Simulate the governor's abandon of the review cycle (no proposal), or a
     completed hold (proposal present)."""
     thesis = e["store"].latest("thesis", subject=ticker)
@@ -490,7 +584,9 @@ def _abandon_horizon_cycle(e, ticker="NVDA", proposal_record=False):
                                        "cited_evidence_ids": [], "reference_price": 100.0},
                           producer="orchestrator", subject=did)
     append_transition(e["store"], did, "abandoned", actor="orchestrator",
-                      reason="governor or agent no-action", recorded_at=e["clock"]())
+                      reason="governor or agent no-action",
+                      extra={"budget_exhausted": True} if budget_killed else None,
+                      recorded_at=e["clock"]())
     return did
 
 
@@ -504,10 +600,80 @@ def test_abandoned_horizon_review_is_retried(env):
     first = e["triggers"].dequeue()
     e["triggers"].cycle_done(first.cycle_id)
     _abandon_horizon_cycle(e)  # governor abandon: no proposal record
-    e["clock"].advance(60)
+    e["clock"].advance(301)
     assert [d["ticker"] for d in e["orch"].horizon_reviews_due()] == ["NVDA"]
     cycle = e["triggers"].dequeue()
     assert cycle is not None and cycle.triggers[0]["safety_critical"] is True
+
+
+def test_horizon_retry_waits_for_the_last_cycle(env):
+    e = env
+    seed_position(e)
+    e["orch"].run(e["cycle"])
+    review_by = parse_utc(e["store"].latest("thesis", subject="NVDA").payload["review_by"])
+    e["clock"].t = review_by + timedelta(seconds=1)
+    assert [d["ticker"] for d in e["orch"].horizon_reviews_due()] == ["NVDA"]
+    first = e["triggers"].dequeue()
+    e["triggers"].cycle_done(first.cycle_id)
+    _abandon_horizon_cycle(e)
+    e["clock"].advance(60)
+    assert e["orch"].horizon_reviews_due() == []
+    e["clock"].advance(241)
+    assert [d["ticker"] for d in e["orch"].horizon_reviews_due()] == ["NVDA"]
+
+
+def test_horizon_request_never_picked_up_is_retried_after_spacing(env):
+    e = env
+    seed_position(e)
+    e["orch"].run(e["cycle"])
+    review_by = parse_utc(e["store"].latest("thesis", subject="NVDA").payload["review_by"])
+    e["clock"].t = review_by + timedelta(seconds=1)
+    assert [d["ticker"] for d in e["orch"].horizon_reviews_due()] == ["NVDA"]
+    e["triggers"].dequeue()  # the cycle vanished: no decision was ever created
+    e["clock"].advance(301)
+    assert [d["ticker"] for d in e["orch"].horizon_reviews_due()] == ["NVDA"]
+
+
+def test_budget_killed_horizon_reviews_do_not_burn_the_cap(env):
+    e = env
+    seed_position(e)
+    e["orch"].run(e["cycle"])
+    review_by = parse_utc(e["store"].latest("thesis", subject="NVDA").payload["review_by"])
+    e["clock"].t = review_by + timedelta(seconds=1)
+    for _ in range(3):
+        assert [d["ticker"] for d in e["orch"].horizon_reviews_due()] == ["NVDA"]
+        cyc = e["triggers"].dequeue()
+        e["triggers"].cycle_done(cyc.cycle_id)
+        _abandon_horizon_cycle(e, budget_killed=True)
+        e["ledger"].debit(2000000)
+        e["clock"].advance(301)
+        assert e["orch"].horizon_reviews_due() == []  # no retry while spent
+        e["ledger"].day_spent = 0                     # budget day rolls over
+    assert [d["ticker"] for d in e["orch"].horizon_reviews_due()] == ["NVDA"]
+
+
+def test_legacy_budget_reason_is_not_counted(env):
+    e = env
+    seed_position(e)
+    e["orch"].run(e["cycle"])
+    review_by = parse_utc(e["store"].latest("thesis", subject="NVDA").payload["review_by"])
+    e["clock"].t = review_by + timedelta(seconds=1)
+    for _ in range(3):
+        assert [d["ticker"] for d in e["orch"].horizon_reviews_due()] == ["NVDA"]
+        cyc = e["triggers"].dequeue()
+        e["triggers"].cycle_done(cyc.cycle_id)
+        thesis = e["store"].latest("thesis", subject="NVDA")
+        did = create_decision(
+            e["store"], producer="orchestrator",
+            trigger={"lane": "slow", "cycle_id": "c-hz",
+                     "triggers": [{"kind": "horizon_review", "thesis_id": thesis.id}]},
+            config_snapshot=e["config"].as_dict(), evidence_ids=[], ticker="NVDA",
+            recorded_at=e["clock"]())
+        append_transition(e["store"], did, "abandoned", actor="orchestrator",
+                          reason="research agent failed: token budget exhausted",
+                          recorded_at=e["clock"]())
+        e["clock"].advance(301)
+    assert [d["ticker"] for d in e["orch"].horizon_reviews_due()] == ["NVDA"]
 
 
 def test_answered_horizon_review_is_not_retried(env):
@@ -520,7 +686,7 @@ def test_answered_horizon_review_is_not_retried(env):
     first = e["triggers"].dequeue()
     e["triggers"].cycle_done(first.cycle_id)
     _abandon_horizon_cycle(e, proposal_record=True)  # hold/no-action was answered
-    e["clock"].advance(60)
+    e["clock"].advance(301)
     assert e["orch"].horizon_reviews_due() == []
 
 
@@ -535,7 +701,7 @@ def test_horizon_retry_is_bounded(env):
         cyc = e["triggers"].dequeue()
         e["triggers"].cycle_done(cyc.cycle_id)
         _abandon_horizon_cycle(e)
-        e["clock"].advance(60)
+        e["clock"].advance(301)
     assert e["orch"].horizon_reviews_due() == []
     assert e["triggers"].dequeue() is None
 

@@ -10,7 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from helpers import DAY, Clock, fake_session
+from helpers import DAY, HALF_DAY, Clock, fake_session
+from moomoo_bot.broker.types import OrderRequest
 from moomoo_bot.calendar import MarketCalendar
 from moomoo_bot.clock import to_utc_iso
 from moomoo_bot.config import ConfigSnapshot
@@ -57,14 +58,6 @@ def make_config(**over):
     return ConfigSnapshot(values)
 
 
-class StubFeatures:
-    def __init__(self, atr=None):
-        self.atr = atr
-
-    def for_ticker(self, ticker, *, now=None, limit=400):
-        return {"ticker": ticker, "features": {"atr": self.atr}, "degraded": []}
-
-
 def make_env(**over):
     st = EvidenceStore()
     clock = Clock(DAY.replace(hour=10, minute=0))
@@ -78,12 +71,11 @@ def make_env(**over):
     engine = ExecutionEngine(st, session, portfolio, validator, MarketCalendar(),
                              config, now=clock, alert=alerts.append)
     engine.recover()
-    features = StubFeatures()
-    mechanical = MechanicalExits(st, config, portfolio, engine, features,
+    mechanical = MechanicalExits(st, config, portfolio, engine,
                                  calendar=MarketCalendar(), now=clock, alert=alerts.append)
     return SimpleNamespace(store=st, clock=clock, config=config, fake=fake,
                            portfolio=portfolio, engine=engine, alerts=alerts,
-                           features=features, mechanical=mechanical)
+                           mechanical=mechanical)
 
 
 def buy(env, ticker="NVDA", qty=5):
@@ -99,6 +91,13 @@ def buy(env, ticker="NVDA", qty=5):
     return did
 
 
+def carry(env, ticker="NVDA", qty=5.0):
+    """A position that existed before this bot: no buy ORDER in the store."""
+    env.fake.submit_order(OrderRequest(ticker=ticker, side="buy", quantity=qty,
+                                       order_type="market", client_order_id=f"carry-{ticker}"))
+    env.portfolio.refresh()
+
+
 def record_thesis(env, ticker="NVDA", *, entry_atr=None):
     did = create_decision(env.store, producer="test", trigger={"kind": "test"},
                           config_snapshot=env.config.as_dict(), evidence_ids=[],
@@ -109,19 +108,27 @@ def record_thesis(env, ticker="NVDA", *, entry_atr=None):
         did, env.config, entry=True, entry_atr=entry_atr)
 
 
-def seed_thesis(env, *, review_by, entry_atr=2.0, ticker="NVDA"):
+def seed_thesis(env, *, review_by, entry_atr=2.0, ticker="NVDA", status="active",
+                at=None):
     thesis = Thesis(ticker=ticker, thesis_text="demand holds", assumptions=[],
                     supporting_evidence_ids=[], invalidation_conditions=["demand falls"],
-                    horizon="days", review_by=to_utc_iso(review_by), entry_atr=entry_atr)
+                    horizon="days", status=status,
+                    invalidated_by="demand falls" if status == "invalidated" else None,
+                    review_by=to_utc_iso(review_by), entry_atr=entry_atr)
     return env.store.append("thesis", thesis.to_payload(), producer="test",
-                            subject=ticker, recorded_at=env.clock())
+                            subject=ticker, recorded_at=at or env.clock())
 
 
-def snapshot_row(env, ticker, atr, at):
-    env.store.append("leaderboard_snapshot",
-                     {"ticker": ticker, "basket": "high_vol", "as_of": at.isoformat(),
-                      "detail": {"features": {"atr": atr}}},
-                     producer="leaderboard", subject=ticker, recorded_at=at)
+def snapshot_row(env, ticker, atr, at, *, bar_end=None, supersedes=None, bars=None):
+    features = {"atr": atr}
+    if bars is not None:
+        features["session_bar_count"] = bars
+    return env.store.append(
+        "leaderboard_snapshot",
+        {"ticker": ticker, "basket": "high_vol", "as_of": at.isoformat(),
+         "bar_end": bar_end.isoformat() if bar_end else None,
+         "detail": {"features": features}},
+        producer="leaderboard", subject=ticker, recorded_at=at, supersedes=supersedes)
 
 
 def repriced(env, price, *, minutes=1):
@@ -139,7 +146,6 @@ def test_stop_fires_at_entry_atr_not_live_atr():
     env = make_env()
     buy(env)
     record_thesis(env, entry_atr=2.0)  # stop = 100 - 2.5 x 2.0 = 95
-    env.features.atr = 0.1             # live ATR would place the stop at 99.75
     repriced(env, 96.0)
     assert env.mechanical.evaluate() == []  # above the entry-ATR stop
     repriced(env, 94.9)
@@ -181,19 +187,144 @@ def test_carried_holding_backfills_from_the_snapshot_before_the_order():
     assert [a["reason"] for a in env.mechanical.evaluate()] == ["atr_stop"]
 
 
-def test_no_anchor_stays_unarmed_until_min_bars_then_alerts():
+def test_backfill_reads_the_latest_buy_epoch():
     env = make_env()
-    buy(env)                       # fill at 10:00, no thesis and no snapshot
-    env.features.atr = 1.0         # live stop = 97.5
-    repriced(env, 97.0, minutes=30)  # two session bars: below min_bars 3
+    snapshot_row(env, "NVDA", 3.0, env.clock() - timedelta(minutes=5))
+    buy(env)  # first epoch at 10:00
+    env.clock.advance(minutes=30)
+    env.portfolio.refresh()  # keep the submission snapshot fresh
+    snapshot_row(env, "NVDA", 1.0, env.clock() - timedelta(minutes=5))
+    buy(env)  # latest epoch at 10:30
+    assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(1.0)
+
+
+def test_bought_holding_without_an_anchor_stays_unarmed_and_alerts():
+    env = make_env()
+    buy(env)                          # bought at 10:00 with no snapshot on record
+    repriced(env, 90.0, minutes=45)   # live ATR is never used as a fallback
     assert env.mechanical.evaluate() == []
-    assert env.alerts == []
-    repriced(env, 97.0, minutes=15)  # three bars: armed on live ATR
+    assert any("no entry ATR at or before the latest buy" in a for a in env.alerts)
+    env.mechanical.evaluate()
+    assert sum("no entry ATR" in a for a in env.alerts) == 1
+
+
+def test_bought_holding_ignores_an_older_anchor_and_a_persisted_arm():
+    env = make_env()
+    seed_thesis(env, review_by=env.clock() + timedelta(days=2), entry_atr=3.0,
+                status="invalidated")
+    env.clock.advance(minutes=1)
+    buy(env)  # latest buy epoch has no snapshot before it
+    env.clock.advance(minutes=1)
+    seed_thesis(env, review_by=env.clock() + timedelta(days=1), entry_atr=None)
+    env.store.append("thesis_update",
+                     {"thesis_id": None, "ticker": "NVDA", "flag": "anchor_armed",
+                      "entry_atr": 3.0},
+                     producer="orchestrator", subject="NVDA", recorded_at=env.clock())
+    repriced(env, 92.4)  # an old 3.0 anchor would fire at 92.5
+    assert env.mechanical.evaluate() == []
+    assert any("latest buy" in a for a in env.alerts)
+    assert not sells(env)
+
+
+def test_carried_holding_recovers_an_older_positive_anchor():
+    env = make_env()
+    carry(env)
+    seed_thesis(env, review_by=env.clock() + timedelta(days=2), entry_atr=3.0,
+                status="invalidated")
+    env.clock.advance(minutes=1)
+    seed_thesis(env, review_by=env.clock() + timedelta(days=1), entry_atr=None)
+    repriced(env, 92.4)  # stop 100 - 2.5 x 3.0 = 92.5
     acted = env.mechanical.evaluate()
     assert [a["reason"] for a in acted] == ["atr_stop"]
+    assert acted[0]["atr"] == pytest.approx(3.0)
+
+
+def test_carried_holding_arms_from_the_last_completed_session():
+    env = make_env()
+    carry(env)
+    friday = env.clock() - timedelta(days=3)  # Monday's last completed session
+    for atr, minutes in ((1.9, 15), (0.3, 30), (1.5, 45)):
+        end = friday + timedelta(minutes=minutes)
+        snapshot_row(env, "NVDA", atr, end, bar_end=end, bars=14)
+    assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(1.5)
+    updates = [r for r in env.store.query(type="thesis_update", subject="NVDA")
+               if r.payload.get("flag") == "anchor_armed"]
+    assert len(updates) == 1
+    assert updates[0].payload["entry_atr"] == pytest.approx(1.5)
+    assert updates[0].payload["session_date"] == friday.date().isoformat()
+    assert any("completed" in a and "armed" in a for a in env.alerts)
+    fresh = MechanicalExits(env.store, env.config, env.portfolio, env.engine,
+                            calendar=MarketCalendar(), now=env.clock, alert=env.alerts.append)
+    assert fresh._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(1.5)
+    repriced(env, 95.2)  # stop from the completed session: 100 - 2.5 x 1.5 = 96.25
+    assert [a["reason"] for a in env.mechanical.evaluate()] == ["atr_stop"]
+
+
+def test_completed_session_arm_ignores_half_built_atrs():
+    env = make_env()
+    carry(env)
+    friday = env.clock() - timedelta(days=3)
+    for bars, atr, minutes in ((1, 27.18, 15), (2, 24.66, 30), (3, 20.22, 45)):
+        end = friday + timedelta(minutes=minutes)
+        snapshot_row(env, "NVDA", atr, end, bar_end=end, bars=bars)
+    assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) is None
+    assert any("unarmed" in a for a in env.alerts)
+    assert env.store.query(type="thesis_update", subject="NVDA") == []
+
+
+def test_completed_session_arm_ignores_the_open_session():
+    env = make_env()
+    carry(env)
+    env.clock.advance(minutes=45)
+    for minutes in (15, 30, 45):
+        end = DAY.replace(hour=9, minute=30) + timedelta(minutes=minutes)
+        snapshot_row(env, "NVDA", 2.0, end, bar_end=end, bars=14)
+    assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) is None
     assert any("no entry ATR on record" in a for a in env.alerts)
-    env.mechanical.evaluate()
-    assert sum("no entry ATR on record" in a for a in env.alerts) == 1
+
+
+def test_completed_session_arm_counts_superseded_snapshots():
+    env = make_env()
+    carry(env)
+    friday = env.clock() - timedelta(days=3)
+    first = friday + timedelta(minutes=15)
+    old = snapshot_row(env, "NVDA", 9.0, first, bar_end=first, bars=14)
+    snapshot_row(env, "NVDA", 8.0, first, bar_end=first, bars=14, supersedes=old)
+    for atr, minutes in ((1.0, 30), (10.0, 45)):
+        end = friday + timedelta(minutes=minutes)
+        snapshot_row(env, "NVDA", atr, end, bar_end=end, bars=14)
+    assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(9.0)
+
+
+def test_carried_holding_arms_after_the_close_from_today():
+    env = make_env()
+    carry(env)
+    env.clock.advance(hours=6, minutes=5)  # 16:05 ET, today is complete
+    for minutes in (45, 60, 75):
+        end = DAY.replace(hour=9, minute=30) + timedelta(minutes=minutes)
+        snapshot_row(env, "NVDA", 2.0, end, bar_end=end, bars=14)
+    assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(2.0)
+
+
+def test_half_day_intraday_uses_the_previous_session_across_the_holiday():
+    env = make_env()
+    env.clock.now = HALF_DAY.replace(hour=12, minute=0)  # 2026-11-27, 13:00 close
+    carry(env)
+    wednesday = HALF_DAY - timedelta(days=2)  # 11-26 is Thanksgiving, closed
+    for minutes in (15, 30, 45):
+        end = wednesday.replace(hour=9, minute=30) + timedelta(minutes=minutes)
+        snapshot_row(env, "NVDA", 2.0, end, bar_end=end, bars=14)
+    assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(2.0)
+
+
+def test_half_day_after_the_close_uses_the_same_session():
+    env = make_env()
+    env.clock.now = HALF_DAY.replace(hour=14, minute=0)
+    carry(env)
+    for minutes in (15, 30, 45):
+        end = HALF_DAY.replace(hour=9, minute=30) + timedelta(minutes=minutes)
+        snapshot_row(env, "NVDA", 2.0, end, bar_end=end, bars=14)
+    assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(2.0)
 
 
 def test_stale_quote_never_triggers_a_mechanical_exit():

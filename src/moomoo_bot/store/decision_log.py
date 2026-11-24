@@ -58,6 +58,7 @@ def append_transition(
     actor: str,
     reason: str,
     evidence_ids: list[str] | None = None,
+    extra: dict[str, Any] | None = None,
     recorded_at: datetime | None = None,
 ) -> str:
     decision = store.get(decision_id)
@@ -84,6 +85,8 @@ def append_transition(
         "reason": reason,
         "evidence_ids": evidence_ids or [],
     }
+    if extra:
+        payload.update(extra)
     return store.append(
         "decision_transition", payload, producer=actor, subject=decision_id,
         links=links, recorded_at=recorded_at or now_utc(),
