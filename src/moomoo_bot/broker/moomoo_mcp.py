@@ -60,7 +60,9 @@ def _us_code(ticker: str) -> str:
 
 
 def _plain_ticker(code: str) -> str:
-    return code.split(".", 1)[1] if "." in code else code
+    # position rows arrive bare (BRK.B) while quotes carry the market prefix
+    # (US.BRK.B); strip only the prefix, never the class-share suffix
+    return code[len("US."):] if code.startswith("US.") else code
 
 
 def _qty_str(value: float) -> str:

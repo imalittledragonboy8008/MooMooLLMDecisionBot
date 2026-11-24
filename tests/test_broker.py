@@ -491,6 +491,21 @@ def test_account_and_positions_mapping():
     assert (live.market_val, live.avg_cost, live.unrealized_pl) == (1999.205, 153.63, 2.015)
 
 
+def test_class_share_symbols_keep_their_suffix():
+    # live 2026-11-23: position rows arrive bare (BRK.B) while quotes use the
+    # US. prefix — splitting at the first dot re-labelled BRK.B as ticker B
+    mcp = StubMCP({
+        "sim_trade_account_list": _accounts(),
+        "sim_trade_position_list": {"ret_code": 0, "data": {"positions": [
+            {"symbol": "BRK.B", "qty": "13", "mv": "7441.525", "cost_price": "575.127"},
+            {"symbol": "US.BRK.B", "qty": "1", "mv": "573.0", "cost_price": "570"},
+        ]}},
+    })
+    client = MoomooMCPClient(mcp, acc_id=PIN, market_id=100)
+    client.connect()
+    assert [p.ticker for p in client.get_positions()] == ["BRK.B", "BRK.B"]
+
+
 @pytest.mark.parametrize("raw,expected", [
     ("SUBMITTED", "submitted"), ("WAITING_SUBMIT", "submitted"),
     ("FILLED_ALL", "filled"), ("FILLED_PART", "partially_filled"),
