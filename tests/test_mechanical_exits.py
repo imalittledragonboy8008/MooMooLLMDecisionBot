@@ -119,12 +119,15 @@ def seed_thesis(env, *, review_by, entry_atr=2.0, ticker="NVDA", status="active"
                             subject=ticker, recorded_at=at or env.clock())
 
 
-def snapshot_row(env, ticker, atr, at, *, bar_end=None, supersedes=None):
+def snapshot_row(env, ticker, atr, at, *, bar_end=None, supersedes=None, bars=None):
+    features = {"atr": atr}
+    if bars is not None:
+        features["session_bar_count"] = bars
     return env.store.append(
         "leaderboard_snapshot",
         {"ticker": ticker, "basket": "high_vol", "as_of": at.isoformat(),
          "bar_end": bar_end.isoformat() if bar_end else None,
-         "detail": {"features": {"atr": atr}}},
+         "detail": {"features": features}},
         producer="leaderboard", subject=ticker, recorded_at=at, supersedes=supersedes)
 
 
@@ -242,28 +245,28 @@ def test_carried_holding_arms_from_the_last_completed_session():
     friday = env.clock() - timedelta(days=3)  # Monday's last completed session
     for atr, minutes in ((1.9, 15), (0.3, 30), (1.5, 45)):
         end = friday + timedelta(minutes=minutes)
-        snapshot_row(env, "NVDA", atr, end, bar_end=end)
-    assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(1.9)
+        snapshot_row(env, "NVDA", atr, end, bar_end=end, bars=14)
+    assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(1.5)
     updates = [r for r in env.store.query(type="thesis_update", subject="NVDA")
                if r.payload.get("flag") == "anchor_armed"]
     assert len(updates) == 1
-    assert updates[0].payload["entry_atr"] == pytest.approx(1.9)
+    assert updates[0].payload["entry_atr"] == pytest.approx(1.5)
     assert updates[0].payload["session_date"] == friday.date().isoformat()
     assert any("completed" in a and "armed" in a for a in env.alerts)
     fresh = MechanicalExits(env.store, env.config, env.portfolio, env.engine,
                             calendar=MarketCalendar(), now=env.clock, alert=env.alerts.append)
-    assert fresh._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(1.9)
-    repriced(env, 95.2)  # stop from the completed session: 100 - 2.5 x 1.9 = 95.25
+    assert fresh._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(1.5)
+    repriced(env, 95.2)  # stop from the completed session: 100 - 2.5 x 1.5 = 96.25
     assert [a["reason"] for a in env.mechanical.evaluate()] == ["atr_stop"]
 
 
-def test_completed_session_arm_needs_distinct_bars():
+def test_completed_session_arm_ignores_half_built_atrs():
     env = make_env()
     carry(env)
     friday = env.clock() - timedelta(days=3)
-    bar = friday + timedelta(minutes=15)
-    snapshot_row(env, "NVDA", 1.9, bar, bar_end=bar)
-    snapshot_row(env, "NVDA", 0.3, friday + timedelta(minutes=30), bar_end=bar)
+    for bars, atr, minutes in ((1, 27.18, 15), (2, 24.66, 30), (3, 20.22, 45)):
+        end = friday + timedelta(minutes=minutes)
+        snapshot_row(env, "NVDA", atr, end, bar_end=end, bars=bars)
     assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) is None
     assert any("unarmed" in a for a in env.alerts)
     assert env.store.query(type="thesis_update", subject="NVDA") == []
@@ -275,7 +278,7 @@ def test_completed_session_arm_ignores_the_open_session():
     env.clock.advance(minutes=45)
     for minutes in (15, 30, 45):
         end = DAY.replace(hour=9, minute=30) + timedelta(minutes=minutes)
-        snapshot_row(env, "NVDA", 2.0, end, bar_end=end)
+        snapshot_row(env, "NVDA", 2.0, end, bar_end=end, bars=14)
     assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) is None
     assert any("no entry ATR on record" in a for a in env.alerts)
 
@@ -285,12 +288,12 @@ def test_completed_session_arm_counts_superseded_snapshots():
     carry(env)
     friday = env.clock() - timedelta(days=3)
     first = friday + timedelta(minutes=15)
-    old = snapshot_row(env, "NVDA", 5.0, first, bar_end=first)
-    snapshot_row(env, "NVDA", 1.0, first, bar_end=first, supersedes=old)
-    for minutes in (30, 45):
+    old = snapshot_row(env, "NVDA", 9.0, first, bar_end=first, bars=14)
+    snapshot_row(env, "NVDA", 8.0, first, bar_end=first, bars=14, supersedes=old)
+    for atr, minutes in ((1.0, 30), (10.0, 45)):
         end = friday + timedelta(minutes=minutes)
-        snapshot_row(env, "NVDA", 0.5, end, bar_end=end)
-    assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(5.0)
+        snapshot_row(env, "NVDA", atr, end, bar_end=end, bars=14)
+    assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(9.0)
 
 
 def test_carried_holding_arms_after_the_close_from_today():
@@ -299,7 +302,7 @@ def test_carried_holding_arms_after_the_close_from_today():
     env.clock.advance(hours=6, minutes=5)  # 16:05 ET, today is complete
     for minutes in (45, 60, 75):
         end = DAY.replace(hour=9, minute=30) + timedelta(minutes=minutes)
-        snapshot_row(env, "NVDA", 2.0, end, bar_end=end)
+        snapshot_row(env, "NVDA", 2.0, end, bar_end=end, bars=14)
     assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(2.0)
 
 
@@ -310,7 +313,7 @@ def test_half_day_intraday_uses_the_previous_session_across_the_holiday():
     wednesday = HALF_DAY - timedelta(days=2)  # 11-26 is Thanksgiving, closed
     for minutes in (15, 30, 45):
         end = wednesday.replace(hour=9, minute=30) + timedelta(minutes=minutes)
-        snapshot_row(env, "NVDA", 2.0, end, bar_end=end)
+        snapshot_row(env, "NVDA", 2.0, end, bar_end=end, bars=14)
     assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(2.0)
 
 
@@ -320,7 +323,7 @@ def test_half_day_after_the_close_uses_the_same_session():
     carry(env)
     for minutes in (15, 30, 45):
         end = HALF_DAY.replace(hour=9, minute=30) + timedelta(minutes=minutes)
-        snapshot_row(env, "NVDA", 2.0, end, bar_end=end)
+        snapshot_row(env, "NVDA", 2.0, end, bar_end=end, bars=14)
     assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(2.0)
 
 

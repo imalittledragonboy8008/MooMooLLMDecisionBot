@@ -19,11 +19,11 @@ no such snapshot stays unarmed and says so once; the time stop, risk engine and
 agent reviews still protect it.
 
 Carried holdings (bought outside this bot) recover the latest positive anchor
-on any thesis; when none exists they arm once from the last COMPLETED session's
-maximum ATR, persisted as an `anchor_armed` thesis update so a restart reuses
-the same level. Arming needs `leaderboard.features.min_bars` distinct bar ends
-from that session; until then the position stays unarmed and the operator is
-told once.
+on any thesis; when none exists they arm once from the median ATR of the last
+COMPLETED session's full-window snapshots (`leaderboard.features.atr_window`
+completed bars each), persisted as an `anchor_armed` thesis update so a
+restart reuses the same level. Half-built ATRs are ignored; until a full
+window exists the position stays unarmed and the operator is told once.
 
 Both author a priority-risk exit through ExecutionEngine.author_exit, which
 bypasses the agent path and every entry-side cap (§9.4). Guards: one exit per
@@ -39,6 +39,7 @@ exactly the residual — marking at authoring would strand those shares.
 from __future__ import annotations
 
 import logging
+import statistics
 from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta
 from typing import Any
@@ -234,21 +235,23 @@ class MechanicalExits:
             start, close = session.open_dt(), session.close_dt()
         if start is None or close is None:
             return None
+        window = int(config.get("leaderboard.features.atr_window", 14))
         by_bar: dict[Any, float] = {}
         for rec in self._store.query(type="leaderboard_snapshot", subject=ticker,
                                      include_superseded=True, limit=10000):
             if not (start <= rec.recorded_at <= close):
                 continue
-            atr = positive_atr(
-                ((rec.payload.get("detail") or {}).get("features") or {}).get("atr"))
+            features = (rec.payload.get("detail") or {}).get("features") or {}
+            if int(features.get("session_bar_count") or 0) < window:
+                continue
+            atr = positive_atr(features.get("atr"))
             if atr is None:
                 continue
             bar_end = rec.payload.get("bar_end")
             by_bar[bar_end] = max(atr, by_bar.get(bar_end, 0.0))
-        min_bars = int(config.get("leaderboard.features.min_bars", 3))
-        if not by_bar or len([b for b in by_bar if b is not None]) < min_bars:
+        if not by_bar:
             return None
-        value = max(by_bar.values())
+        value = statistics.median(by_bar.values())
         thesis = self._thesis.active(ticker)
         self._store.append(
             "thesis_update",
@@ -260,8 +263,8 @@ class MechanicalExits:
             self._armed_alerted.add(ticker)
             self._notify(
                 ticker, f"no entry ATR on record — the mechanical stop is armed on "
-                        f"the completed {session_date} session's max ATR ({value:.4g}) "
-                        f"after {min_bars} bars")
+                        f"the completed {session_date} session's median full-window "
+                        f"ATR ({value:.4g}, {window} bars)")
         return value
 
     def _notify_unarmed(self, ticker: str, why: str) -> None:
