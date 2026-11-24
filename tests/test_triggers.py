@@ -97,6 +97,36 @@ def test_priority_score_components_logged():
     assert s2 < score
 
 
+def test_dequeue_serves_entries_before_analysis_and_reviews(env):
+    store, clock, engine = env
+    engine.request_cycle("GOOGL", {"kind": "scheduled_review", "reason": "slot"})
+    engine.request_cycle("AMD", {"kind": "interpretation", "priority": 0.9})
+    engine.request_cycle("NVDA", {"kind": "leaderboard_entry", "rank": 1,
+                                  "percentile": 90.0, "target_weight": 0.05})
+    first = engine.dequeue()
+    assert first is not None and first.ticker == "NVDA"  # entry first
+    engine.cycle_done(first.cycle_id)
+    second = engine.dequeue()
+    assert second is not None and second.ticker == "AMD"  # ordinary analysis next
+    engine.cycle_done(second.cycle_id)
+    third = engine.dequeue()
+    assert third is not None and third.ticker == "GOOGL"  # review-only cycle last
+    engine.cycle_done(third.cycle_id)
+    assert engine.dequeue() is None
+
+
+def test_an_entry_merged_into_a_queued_review_upgrades_it(env):
+    store, clock, engine = env
+    engine.request_cycle("NVDA", {"kind": "scheduled_review", "reason": "slot"})
+    engine.request_cycle("AMD", {"kind": "interpretation", "priority": 0.9})
+    engine.request_cycle("NVDA", {"kind": "leaderboard_entry", "rank": 1,
+                                  "percentile": 90.0, "target_weight": 0.05})
+    first = engine.dequeue()
+    assert first is not None and first.ticker == "NVDA"
+    assert {t["kind"] for t in first.triggers} == {"scheduled_review",
+                                                  "leaderboard_entry"}
+
+
 def test_15_syndicated_copies_produce_one_cycle(env):
     store, clock, engine = env
     interps = []

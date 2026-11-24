@@ -119,10 +119,13 @@ class QcaClient:
         self.keepalive = keepalive
 
     def dispatch(self, role: str, task: str, context: dict[str, Any], *,
-                 timeout: float) -> dict[str, Any]:
-        """Hard timeout per attempt; `retries` retries then AgentError (abstain)."""
+                 timeout: float, attempts: int | None = None) -> dict[str, Any]:
+        """Hard timeout per attempt; `retries` retries then AgentError (abstain).
+        A caller with a wall-clock deadline passes `attempts=1`: a retry could
+        overrun the tick that entries and exits are waiting on."""
+        tries = self._retries + 1 if attempts is None else max(1, int(attempts))
         last: Exception | None = None
-        for _ in range(self._retries + 1):
+        for _ in range(tries):
             if self.ledger.remaining() <= 0:
                 raise AgentError("token budget exhausted")
             if self.keepalive is not None:
@@ -134,7 +137,7 @@ class QcaClient:
             except AgentError as exc:
                 last = exc
                 log.warning("agent %s attempt failed: %s", role, exc)
-        raise AgentError(f"agent {role} failed after {self._retries + 1} attempts: {last}")
+        raise AgentError(f"agent {role} failed after {tries} attempts: {last}")
 
 
 # -- length handling: paragraph-boundary chunks, never silent truncation -------

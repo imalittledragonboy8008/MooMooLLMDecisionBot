@@ -25,6 +25,13 @@ completed bars each), persisted as an `anchor_armed` thesis update so a
 restart reuses the same level. Half-built ATRs are ignored; until a full
 window exists the position stays unarmed and the operator is told once.
 
+An armed completed-session anchor is authoritative for its position epoch:
+later thesis renewals may still carry an `entry_atr`, but they never re-price
+or loosen that stop. A new buy after the arm or an observed flat book
+(`anchor_epoch_closed`) starts a new epoch; the next completed session may arm
+afresh. Effective stop changes are recorded once per change (`atr_stop_level`
+thesis update with old/new/cause), never per tick.
+
 Both author a priority-risk exit through ExecutionEngine.author_exit, which
 bypasses the agent path and every entry-side cap (§9.4). Guards: one exit per
 ticker while an exit order is open, never act on a missing or stale quote.
@@ -55,6 +62,11 @@ from .store.store import EvidenceStore
 
 log = logging.getLogger(__name__)
 
+_ARM_FLAG = "anchor_armed"
+_ARM_SOURCE = "completed_session"
+_EPOCH_CLOSED_FLAG = "anchor_epoch_closed"
+_STOP_LEVEL_FLAG = "atr_stop_level"
+
 
 class MechanicalExits:
     def __init__(self, store: EvidenceStore, config: Any, portfolio: PortfolioState,
@@ -77,6 +89,13 @@ class MechanicalExits:
         self._time_stop_done: set[str] = set()
         self._unarmed_alerted: set[str] = set()
         self._armed_alerted: set[str] = set()
+        # position epochs: a ticker tracks while held; going flat writes one
+        # durable close marker so the next epoch cannot inherit old anchors
+        self._tracked: set[str] = set()
+        self._epoch_floor_cache: dict[str, datetime | None] = {}
+        self._stop_levels: dict[str, tuple[float, float, float]] = {}
+        self._stop_levels_loaded: set[str] = set()
+        self._atr_cause: dict[str, str] = {}
 
     def _current_config(self) -> ConfigSnapshot:
         return self._config.current() if hasattr(self._config, "current") else self._config
@@ -123,6 +142,8 @@ class MechanicalExits:
         snap = self._portfolio.snapshot()
         if snap is None or not snap.is_fresh(now, stale):
             return []
+        held = {p.ticker for p in snap.positions if p.quantity > 0}
+        self._settle_closed_epochs(held)
         # settle finished exits first: a filled time stop closes a position that
         # no longer appears below, and its one-shot must still be recorded
         for ticker in list(self._authored):
@@ -132,6 +153,7 @@ class MechanicalExits:
             if pos.quantity <= 0 or pos.avg_cost <= 0:
                 continue
             ticker = pos.ticker
+            self._tracked.add(ticker)
             if self._exit_in_flight(ticker, stale):
                 continue
             if self._execution.has_pending_exit(ticker):
@@ -143,6 +165,8 @@ class MechanicalExits:
             atr = self._entry_atr(ticker, now, config)
             if atr is not None:
                 stop = pos.avg_cost - multiple * atr
+                self._note_stop_level(ticker, pos.avg_cost, atr, stop, multiple,
+                                      self._atr_cause.get(ticker, "unknown"))
                 if quote.price <= stop:
                     did = self._author(ticker, pos.quantity, "atr_stop", None)
                     log.info("mechanical exit: %s ATR stop — last %.2f <= %.2f "
@@ -179,45 +203,193 @@ class MechanicalExits:
                 thesis_id: str | None) -> str:
         did = self._execution.author_exit(
             ticker, quantity, priority="risk", reason=reason, full_close=True)
+        # A deterministic exit has no agent proposal, but the trace audit walks
+        # order -> decision -> proposal. Record the decision's intent explicitly
+        # (action exit, full close, confidence 1.0) so audit stays strict rather
+        # than carving out an exemption for mechanical exits.
+        self._store.append(
+            "proposal",
+            {"action": "exit", "ticker": ticker, "target_weight": 0.0,
+             "thesis": f"mechanical {reason}: the exit rule fired",
+             "thesis_evidence_ids": [], "cited_evidence_ids": [],
+             "invalidation": f"{reason} no longer applies",
+             "horizon": "intraday", "confidence": 1.0, "full_close": True,
+             "reason": reason, "quantity": quantity},
+            producer="mechanical_exits", subject=did, recorded_at=self._now(),
+            links=[{"rel": "decision", "id": did}])
         self._authored[ticker] = {"decision_id": did, "reason": reason,
                                   "thesis_id": thesis_id}
         return did
 
     def _entry_atr(self, ticker: str, now: datetime,
                    config: ConfigSnapshot) -> float | None:
+        value, cause = self._resolve_entry_atr(ticker, now, config)
+        self._atr_cause[ticker] = cause or "unarmed"
+        return value
+
+    def _resolve_entry_atr(self, ticker: str, now: datetime,
+                           config: ConfigSnapshot) -> tuple[float | None, str | None]:
+        # An armed completed-session anchor owns this position epoch. It is
+        # checked BEFORE the active thesis: a renewal written after the arm
+        # carries a fresh entry_atr, and must not re-price the stop (WMT
+        # 2026-11-25: 0.33645 armed, renewal wrote 0.94495).
+        value = self._armed_completed_anchor(ticker)
+        if value is not None:
+            return value, "armed completed-session anchor"
         thesis = self._thesis.active(ticker)
         value = positive_atr(thesis.payload.get("entry_atr") if thesis else None)
-        if value is not None:
-            return value
+        if value is not None and self._in_current_epoch(thesis, ticker):
+            return value, "active thesis entry_atr"
         bought = latest_buy_order_at(self._store, ticker)
         if bought is not None:
             value = self._backfill_atr(ticker, as_of=bought)
             if value is not None:
-                return value
+                return value, "latest-buy leaderboard backfill"
             self._notify_unarmed(ticker, "no entry ATR at or before the latest buy")
-            return None
+            return None, None
         # carried: no bot buy order, so any positive anchor is from before the
         # position and safe; a bought name must never read an older epoch
         for rec in self._store.query(type="thesis", subject=ticker,
                                      include_superseded=True, limit=1000):
             value = positive_atr(rec.payload.get("entry_atr"))
-            if value is not None:
-                return value
+            if value is not None and self._in_current_epoch(rec, ticker):
+                return value, "carried thesis anchor"
         value = self._persisted_anchor(ticker)
         if value is not None:
-            return value
+            return value, "persisted anchor_armed"
         value = self._completed_session_atr(ticker, now, config)
         if value is not None:
-            return value
+            return value, "completed-session median"
         self._notify_unarmed(ticker, "no entry ATR on record")
-        return None
+        return None, None
 
     def _persisted_anchor(self, ticker: str) -> float | None:
         for rec in self._store.query(type="thesis_update", subject=ticker, limit=1000):
-            if rec.payload.get("flag") == "anchor_armed":
+            if rec.payload.get("flag") == _ARM_FLAG \
+                    and self._arm_is_current(ticker, rec):
                 value = positive_atr(rec.payload.get("entry_atr"))
                 if value is not None:
                     return value
+        return None
+
+    def _armed_completed_anchor(self, ticker: str) -> float | None:
+        """The newest completed-session arm that still belongs to the current
+        position epoch. Older arms and arms that a buy or a flat book has
+        already closed are ignored, so a re-entry re-arms from its own data."""
+        for rec in self._store.query(type="thesis_update", subject=ticker, limit=1000):
+            if rec.payload.get("flag") != _ARM_FLAG \
+                    or rec.payload.get("source") != _ARM_SOURCE:
+                continue
+            if not self._arm_is_current(ticker, rec):
+                return None
+            return positive_atr(rec.payload.get("entry_atr"))
+        return None
+
+    def _arm_is_current(self, ticker: str, arm: Any) -> bool:
+        floor = self._epoch_floor(ticker)
+        if floor is not None and arm.recorded_at <= floor:
+            return False  # the epoch it was armed for has closed
+        bought = latest_buy_order_at(self._store, ticker)
+        return bought is None or bought <= arm.recorded_at
+
+    def _epoch_floor(self, ticker: str) -> datetime | None:
+        """Recorded_at of the latest observed position close for the ticker;
+        anchors and thesis values from at/before it belong to an older epoch."""
+        if ticker in self._epoch_floor_cache:
+            return self._epoch_floor_cache[ticker]
+        floor = None
+        for rec in self._store.query(type="thesis_update", subject=ticker, limit=1000):
+            if rec.payload.get("flag") == _EPOCH_CLOSED_FLAG:
+                floor = rec.recorded_at
+                break
+        self._epoch_floor_cache[ticker] = floor
+        return floor
+
+    def _in_current_epoch(self, rec: Any, ticker: str) -> bool:
+        if rec is None:
+            return False
+        floor = self._epoch_floor(ticker)
+        return floor is None or rec.recorded_at > floor
+
+    def _settle_closed_epochs(self, held: set[str]) -> None:
+        """One durable marker when a tracked position goes flat, so a later
+        position cannot inherit the closed epoch's anchor or thesis ATRs."""
+        for ticker in list(self._tracked):
+            if ticker in held:
+                continue
+            self._tracked.discard(ticker)
+            self._stop_levels.pop(ticker, None)
+            self._stop_levels_loaded.discard(ticker)
+            self._close_epoch(ticker)
+
+    def _close_epoch(self, ticker: str) -> None:
+        now = self._now()
+        self._store.append(
+            "thesis_update",
+            {"thesis_id": None, "ticker": ticker, "flag": _EPOCH_CLOSED_FLAG,
+             "source": "mechanical_exits"},
+            producer="mechanical_exits", subject=ticker, recorded_at=now)
+        self._epoch_floor_cache[ticker] = now
+        log.info("mechanical exit: %s position closed — the next position starts "
+                 "a new anchor epoch", ticker)
+
+    def _note_stop_level(self, ticker: str, avg_cost: float, atr: float,
+                         stop: float, multiple: float, cause: str) -> None:
+        """Persist an effective-stop change once (old/new/cause), never per tick.
+        The prior level is read from the log once per position epoch, so a
+        restart does not re-record an unchanged stop."""
+        if ticker not in self._stop_levels_loaded:
+            prior = self._stored_stop_level(ticker)
+            if prior is not None:
+                self._stop_levels[ticker] = prior
+            self._stop_levels_loaded.add(ticker)
+        prior = self._stop_levels.get(ticker)
+        if prior is not None:
+            old_stop, old_atr, old_cost = prior
+            if (abs(old_stop - stop) < 1e-9 and abs(old_atr - atr) < 1e-9
+                    and abs(old_cost - avg_cost) < 1e-9):
+                return
+            if abs(old_atr - atr) >= 1e-9:
+                why = cause or "entry ATR changed"
+            elif abs(old_cost - avg_cost) >= 1e-9:
+                why = "average cost changed"
+            else:
+                why = cause or "stop level changed"
+            previous_stop, previous_atr, previous_cost = prior
+            log.warning("effective ATR stop changed for %s: %.4f -> %.4f "
+                        "(cause: %s; entry ATR %.5f -> %.5f, avg cost %.4f -> %.4f)",
+                        ticker, old_stop, stop, why, old_atr, atr, old_cost, avg_cost)
+        else:
+            why = "initial"
+            previous_stop = previous_atr = previous_cost = None
+            log.info("effective ATR stop recorded for %s: %.4f "
+                     "(avg cost %.4f, entry ATR %.5f x %.1f, source: %s)",
+                     ticker, stop, avg_cost, atr, multiple, cause)
+        self._stop_levels[ticker] = (stop, atr, avg_cost)
+        self._store.append(
+            "thesis_update",
+            {"thesis_id": None, "ticker": ticker, "flag": _STOP_LEVEL_FLAG,
+             "source": "mechanical_exits", "stop": round(stop, 6),
+             "entry_atr": atr, "avg_cost": avg_cost, "atr_multiple": multiple,
+             "previous_stop": previous_stop, "previous_entry_atr": previous_atr,
+             "previous_avg_cost": previous_cost, "cause": why},
+            producer="mechanical_exits", subject=ticker, recorded_at=self._now())
+
+    def _stored_stop_level(self, ticker: str) -> tuple[float, float, float] | None:
+        floor = self._epoch_floor(ticker)
+        for rec in self._store.query(type="thesis_update", subject=ticker, limit=200):
+            if rec.payload.get("flag") != _STOP_LEVEL_FLAG:
+                continue
+            if floor is not None and rec.recorded_at <= floor:
+                return None  # prior epoch's level is not a baseline for this one
+            stop = rec.payload.get("stop")
+            atr = positive_atr(rec.payload.get("entry_atr"))
+            cost = rec.payload.get("avg_cost")
+            if isinstance(stop, (int, float)) and not isinstance(stop, bool) \
+                    and atr is not None \
+                    and isinstance(cost, (int, float)) and not isinstance(cost, bool):
+                return float(stop), atr, float(cost)
+            return None
         return None
 
     def _completed_session_atr(self, ticker: str, now: datetime,
@@ -256,8 +428,8 @@ class MechanicalExits:
         self._store.append(
             "thesis_update",
             {"thesis_id": thesis.id if thesis else None, "ticker": ticker,
-             "flag": "anchor_armed", "entry_atr": value,
-             "source": "completed_session", "session_date": session_date.isoformat()},
+             "flag": _ARM_FLAG, "entry_atr": value,
+             "source": _ARM_SOURCE, "session_date": session_date.isoformat()},
             producer="orchestrator", subject=ticker, recorded_at=now)
         if ticker not in self._armed_alerted:
             self._armed_alerted.add(ticker)

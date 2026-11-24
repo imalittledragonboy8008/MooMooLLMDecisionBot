@@ -2,6 +2,7 @@
 transitions, decision reconstruction from config snapshot, thesis lifecycle (§7/§8/§11/§12)."""
 
 import json
+import time
 from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -114,6 +115,18 @@ class CycleTransport:
         return {}, 10
 
 
+class DeadlineTransport(CycleTransport):
+    """Records the per-call bounds a same-tick deadline hands to QcaClient."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.timeouts: list[float] = []
+
+    def dispatch(self, role, task, context, timeout, *, attempts=None):
+        self.timeouts.append(timeout)
+        return super().dispatch(role, task, context, timeout)
+
+
 def seed_evidence(store, clock):
     sid = store.append("feed_item", {"source": "news", "tickers": ["NVDA"],
                                      "title": "NVDA earnings", "text": "NVDA beat revenue estimates.",
@@ -187,6 +200,43 @@ def test_full_cycle_to_approved_and_filled(env):
     assert "criticized" in states and "revised" in states and "approved" in states
     # thesis recorded
     assert e["store"].latest("thesis", subject="NVDA") is not None
+
+
+def test_a_tick_deadline_clamps_agent_calls_to_the_remaining_time(env):
+    e = env
+    transport = DeadlineTransport(proposal(e["iid"]))
+    e["orch"]._client = QcaClient(transport, e["ledger"])
+    deadline = time.monotonic() + 30
+    e["orch"].run(e["cycle"], deadline=deadline)
+    # each call sees only the time the tick has left, never the full timeout
+    assert transport.timeouts and all(0 < timeout <= 30.5
+                                      for timeout in transport.timeouts)
+    e["engine"].drain()
+    assert e["fake"].submit_count == 1
+
+
+def test_a_tick_deadline_disables_retries(env):
+    e = env
+    transport = DeadlineTransport(proposal(e["iid"]), fail_task="propose")
+    e["orch"]._client = QcaClient(transport, e["ledger"])  # retries=2 normally
+    e["orch"].run(e["cycle"], deadline=time.monotonic() + 30)
+    proposes = [c for c in transport.calls if c == ("research_decision", "propose")]
+    assert len(proposes) == 1  # no retry can overrun the tick
+    decision = e["store"].query(type="decision", limit=1)[0]
+    assert current_state(e["store"], decision.id) == "abandoned"
+
+
+def test_an_expired_tick_deadline_abandons_without_any_agent_call(env):
+    e = env
+    transport = DeadlineTransport(proposal(e["iid"]))
+    e["orch"]._client = QcaClient(transport, e["ledger"])
+    e["orch"].run(e["cycle"], deadline=time.monotonic() + 1)
+    assert transport.calls == []
+    decision = e["store"].query(type="decision", limit=1)[0]
+    assert current_state(e["store"], decision.id) == "abandoned"
+    transition = e["store"].query(type="decision_transition", subject=decision.id,
+                                  limit=10)[0]
+    assert "deadline" in transition.payload["reason"]
 
 
 def test_config_snapshot_embedded(env):

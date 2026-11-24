@@ -49,6 +49,9 @@ class _CycleBudgetExceeded(Exception):
 
 _STOP = object()  # critic loop says: do not validate this cycle
 
+# no agent call starts with less than this much tick time left
+_DEADLINE_MIN_SECONDS = 10.0
+
 # Same-session buy dedupe reads orders + transitions bounded; hitting the bound
 # is treated as "cannot prove the name is unbought" and fails closed.
 DEDUPE_QUERY_LIMIT = 2000
@@ -79,6 +82,7 @@ class _Cycle:
     timeout: float
     budget: int | None
     available_evidence_ids: list[str]
+    deadline: float | None = None                 # time.monotonic() tick budget
     tokens: int = 0
     per_role: dict[str, int] = field(default_factory=dict)
     entry_anchor: dict[str, Any] | None = None   # P7 deterministic exposure
@@ -418,9 +422,9 @@ class Orchestrator:
 
     # -- CycleRunner ------------------------------------------------------------------
 
-    def run(self, cycle: CycleInput) -> None:
+    def run(self, cycle: CycleInput, *, deadline: float | None = None) -> None:
         try:
-            self._run(cycle)
+            self._run(cycle, deadline=deadline)
         finally:
             if self._triggers is not None:
                 try:
@@ -429,7 +433,7 @@ class Orchestrator:
                     # run directly (not dequeued through this engine): nothing to clear
                     log.debug("cycle %s was not in flight — no cycle_done needed", cycle.cycle_id)
 
-    def _run(self, cycle: CycleInput) -> None:
+    def _run(self, cycle: CycleInput, *, deadline: float | None = None) -> None:
         config = self._current_config()
         started_at = self._now()
         gov = self._governor(config)
@@ -448,6 +452,7 @@ class Orchestrator:
             timeout=float(config.get("budgets.agent_timeout_seconds", 180)),
             budget=budget,
             available_evidence_ids=list(evidence_ids),
+            deadline=deadline,
             entry_anchor=next((t for t in cycle.triggers
                                if t.get("kind") == "leaderboard_entry"), None),
         )
@@ -731,15 +736,28 @@ class Orchestrator:
 
     # -- helpers ---------------------------------------------------------------------
 
+    def _dispatch_limits(self, cyc: _Cycle) -> tuple[float, int | None]:
+        """Bounds for one agent call. With a same-tick deadline each call gets a
+        single hard attempt clamped to the time the tick has left — a retry
+        could double past the tick, and a call that cannot fit never starts."""
+        if cyc.deadline is None:
+            return cyc.timeout, None
+        remaining = cyc.deadline - time.monotonic()
+        if remaining < _DEADLINE_MIN_SECONDS:
+            raise AgentError("cycle deadline exceeded")
+        return max(1.0, min(cyc.timeout, remaining)), 1
+
     def _dispatch(self, cyc: _Cycle, role: str, task: str, context: dict) -> Any:
         if cyc.budget is not None and cyc.tokens >= cyc.budget:
             raise _CycleBudgetExceeded(f"per-cycle token budget {cyc.budget} exhausted")
+        timeout, attempts = self._dispatch_limits(cyc)
         started = time.monotonic()
         before = self._client.ledger.total_spent
         result: Any = None
         error: str | None = None
         try:
-            result = self._client.dispatch(role, task, context, timeout=cyc.timeout)
+            result = self._client.dispatch(role, task, context, timeout=timeout,
+                                           attempts=attempts)
             if task == "analyze":
                 result = self._validated_analyst(cyc, role, result, context)
             elif task == "critique":
@@ -779,10 +797,11 @@ class Orchestrator:
                 log.warning("analyst %s output rejected (%s) — one repair", role, exc)
                 self._record_agent(cyc, role, "analyze", result, 0, str(exc), 0,
                                    kind="agent_output_invalid")
+                timeout, attempts = self._dispatch_limits(cyc)
                 result = self._client.dispatch(
                     role, "repair",
                     {**context, "invalid_output": result, "validation_error": str(exc)},
-                    timeout=cyc.timeout)
+                    timeout=timeout, attempts=attempts)
                 continue
             if dropped:
                 log.warning("analyst %s cited unknown evidence %s — dropped", role, dropped)

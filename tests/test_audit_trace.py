@@ -3,10 +3,12 @@ source item traceability, read-only."""
 
 import importlib.util
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 from helpers import add_news, config_with, store
 from moomoo_bot.store.decision_log import append_transition, create_decision
+from test_mechanical_exits import carry, make_env, repriced, seed_thesis
 
 spec = importlib.util.spec_from_file_location(
     "audit_trace", Path(__file__).resolve().parents[1] / "scripts" / "audit_trace.py")
@@ -92,3 +94,32 @@ def test_cli_exit_code_reflects_broken_links(tmp_path, capsys):
     st.close()
     assert audit.main(["--store", str(path)]) == 1
     assert "broken traceability" in capsys.readouterr().out
+
+
+def test_mechanical_exit_store_audits_green_and_still_fails_a_broken_link(tmp_path):
+    """A mechanical ATR exit has no agent proposal; the mechanical path writes a
+    linked exit/full_close proposal so the strict audit passes. A genuinely
+    broken order→decision link must still fail."""
+    from moomoo_bot.store.store import EvidenceStore
+    path = tmp_path / "mechanical.sqlite3"
+    env = make_env(store_path=path)
+    carry(env)
+    seed_thesis(env, review_by=env.clock() + timedelta(days=2), entry_atr=3.0)
+    repriced(env, 92.4)  # stop 92.5
+    assert [a["reason"] for a in env.mechanical.evaluate()] == ["atr_stop"]
+    env.engine.drain()
+    proposal = env.store.latest("proposal", subject=env.store.query(
+        type="decision", limit=1)[0].id)
+    assert proposal is not None
+    assert proposal.payload["action"] == "exit"
+    assert proposal.payload["full_close"] is True
+    assert proposal.payload["confidence"] == 1.0
+    env.store.close()
+
+    assert audit.main(["--store", str(path)]) == 0
+    st = EvidenceStore(path)
+    st.append("order", {"client_order_id": "broken", "decision_id": "gone",
+                        "ticker": "NVDA", "side": "buy", "quantity": 1.0},
+              producer="execution")
+    st.close()
+    assert audit.main(["--store", str(path)]) == 1

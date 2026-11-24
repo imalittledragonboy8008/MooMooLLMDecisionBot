@@ -149,6 +149,14 @@ def test_keepalive_runs_before_every_attempt():
     assert len(transport.calls) == 2
 
 
+def test_attempts_override_keeps_a_deadline_call_to_one_try():
+    transport = ScriptedTransport(fail_times=5)
+    client = QcaClient(transport, BudgetLedger(make_config()), retries=2)
+    with pytest.raises(AgentError, match="after 1 attempts"):
+        client.dispatch("analyst", "analyze", {}, timeout=5, attempts=1)
+    assert len(transport.calls) == 1
+
+
 def test_unadmitted_item_never_interpreted(env):
     store, config, laya, transport, worker, _ = env
     # entity match but no keyword and low-reliability source -> gate failure
