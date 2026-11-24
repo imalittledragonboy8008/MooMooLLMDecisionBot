@@ -436,10 +436,13 @@ def test_correlation_spike_binds_cluster_caps_and_excess_goes_to_cash():
     assert report["min_cash_pct"] >= 0.15
     assert report["avg_cash_pct"] > 0.5  # the excess is cash, not a 6th name
 
-    # the leader fills the cluster; the names behind it are ranked but get nothing
+    # the leader pair is what actually gets bought; same-session buy dedupe then
+    # keeps the exited names from being re-bought, so the book ends flat in cash
     account = replay.broker.get_account()
+    bought = {f["ticker"] for f in report["fill_detail"] if f["side"] == "buy"}
+    assert bought == {"NVDA", "AMD"}, bought
     held = {p.ticker: p.market_val / account.equity for p in replay.broker.get_positions()}
-    assert set(held) == {"NVDA", "AMD"}, held
+    assert set(held) == set(), held
     assert account.cash / account.equity > 0.5
 
 

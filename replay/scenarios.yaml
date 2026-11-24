@@ -439,7 +439,7 @@ scenarios:
     news:
       - {at: "2026-11-16T09:45:00-05:00", tickers: [NVDA, AMD, TSLA]}
     expect:
-      fills: 1
+      buy_fills: 1                    # exits legitimately sell; the wall caps buys
       reasons_contain: ["executed orders/day reached"]
       audits: {all_fills_ranked: true}
 
@@ -471,7 +471,7 @@ scenarios:
       tickers:
         NVDA: {start: 100.0, step: 0.60, seed: 1}
         AMD: {start: 120.0, step: 0.10, seed: 2}
-        SMCI: {start: 0.80, step: 0.01, seed: 4}
+        SMCI: {start: 0.80, step: 0.001, seed: 4}   # stays sub-$1 all scenario
     news:
       - {at: "2026-11-16T09:45:00-05:00", tickers: [NVDA, AMD, SMCI]}
     expect:

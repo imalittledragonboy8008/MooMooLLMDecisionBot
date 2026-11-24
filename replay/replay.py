@@ -571,6 +571,9 @@ class BarRun:
     def run(self) -> dict[str, Any]:
         report = self.replay.run()
         report["agent_calls"] = len(self.transport.calls)
+        # exits legitimately sell, so order-cap scenarios count buys, not fills
+        report["buy_fills"] = sum(1 for f in report.get("fill_detail") or []
+                                  if f.get("side") == "buy")
         report["audits"] = self.audits(report)
         report["reasons"] = self._reasons()
         return report
