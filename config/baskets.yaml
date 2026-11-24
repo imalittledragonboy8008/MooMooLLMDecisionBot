@@ -42,17 +42,16 @@ baskets:
     - LLY
     - META
     - MSFT
-    - PANW
     - SPCX
     - TSLA
     - UNH
+    - V
     - WMT
   high_vol:
     label: High-volatility growth / momentum
     tickers:
     - AMD
     - ANT
-    - ASML
     - CRWD
     - DELL
     - GEV
@@ -61,6 +60,7 @@ baskets:
     - MU
     - NVDA
     - ORCL
+    - PANW
     - PLTR
     - SKHY
     - SNDK
