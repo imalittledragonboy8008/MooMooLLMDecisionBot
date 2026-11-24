@@ -12,13 +12,18 @@ Two deterministic exits run on every tick, independent of LLM cycles:
 
 The ATR is the one the entry was sized against — the ranking row's, carried on
 the thesis — not today's live ATR, which is a mean of one or two bars early in
-a session and would stop the position out on noise. Carried holdings recorded
-before entry_atr existed are backfilled from the last leaderboard snapshot at
-or before their first buy ORDER (data the bot saw before it committed). A
-position with no anchor at all stays unarmed until `leaderboard.features.min_bars`
-session bars (the same count that makes today's features trustworthy) have
-elapsed since its first fill; then the live ATR anchors it and the operator is
-told, once.
+a session and would stop the position out on noise. Bought names backfill from
+the last leaderboard snapshot at or before their LATEST buy order, so a
+re-entry reads its own epoch and never an older anchor. A bought position with
+no such snapshot stays unarmed and says so once; the time stop, risk engine and
+agent reviews still protect it.
+
+Carried holdings (bought outside this bot) recover the latest positive anchor
+on any thesis; when none exists they arm once from the last COMPLETED session's
+maximum ATR, persisted as an `anchor_armed` thesis update so a restart reuses
+the same level. Arming needs `leaderboard.features.min_bars` distinct bar ends
+from that session; until then the position stays unarmed and the operator is
+told once.
 
 Both author a priority-risk exit through ExecutionEngine.author_exit, which
 bypasses the agent path and every entry-side cap (§9.4). Guards: one exit per
@@ -41,9 +46,7 @@ from typing import Any
 from .calendar import MarketCalendar
 from .clock import now_utc, parse_utc
 from .config import ConfigSnapshot
-from .features import IntradayFeatures
-from .orchestrator import (ThesisLog, first_buy_fill, first_buy_order_at,
-                           positive_atr, session_bars_held)
+from .orchestrator import ThesisLog, latest_buy_order_at, positive_atr
 from .portfolio import PortfolioState
 from .store.decision_log import current_state
 from .store.schemas import TERMINAL_DECISION_STATES
@@ -54,7 +57,7 @@ log = logging.getLogger(__name__)
 
 class MechanicalExits:
     def __init__(self, store: EvidenceStore, config: Any, portfolio: PortfolioState,
-                 execution: Any, features: IntradayFeatures, *,
+                 execution: Any, *,
                  calendar: MarketCalendar | None = None,
                  now: Callable[[], datetime] = now_utc,
                  alert: Callable[[str], None] | None = None):
@@ -62,7 +65,6 @@ class MechanicalExits:
         self._config = config
         self._portfolio = portfolio
         self._execution = execution
-        self._features = features
         self._calendar = calendar
         self._now = now
         self._alert = alert
@@ -72,7 +74,8 @@ class MechanicalExits:
         # ticker is held here until its decision is terminal and settled
         self._authored: dict[str, dict[str, Any]] = {}
         self._time_stop_done: set[str] = set()
-        self._fallback_alerted: set[str] = set()
+        self._unarmed_alerted: set[str] = set()
+        self._armed_alerted: set[str] = set()
 
     def _current_config(self) -> ConfigSnapshot:
         return self._config.current() if hasattr(self._config, "current") else self._config
@@ -185,33 +188,97 @@ class MechanicalExits:
         value = positive_atr(thesis.payload.get("entry_atr") if thesis else None)
         if value is not None:
             return value
-        value = self._backfill_atr(ticker)
+        bought = latest_buy_order_at(self._store, ticker)
+        if bought is not None:
+            value = self._backfill_atr(ticker, as_of=bought)
+            if value is not None:
+                return value
+            self._notify_unarmed(ticker, "no entry ATR at or before the latest buy")
+            return None
+        # carried: no bot buy order, so any positive anchor is from before the
+        # position and safe; a bought name must never read an older epoch
+        for rec in self._store.query(type="thesis", subject=ticker,
+                                     include_superseded=True, limit=1000):
+            value = positive_atr(rec.payload.get("entry_atr"))
+            if value is not None:
+                return value
+        value = self._persisted_anchor(ticker)
         if value is not None:
             return value
-        # no anchor anywhere: arm on live ATR only once today's features have
-        # the same minimum bar count the ranker demands, and say so
-        fill = first_buy_fill(self._store, ticker)
-        min_bars = int(config.get("leaderboard.features.min_bars", 3))
-        if fill is None or session_bars_held(fill, now, self._calendar) < min_bars:
-            return None
-        feats = self._features.for_ticker(ticker, now=now)
-        live = positive_atr((feats.get("features") or {}).get("atr"))
-        if live is None:
-            return None
-        if ticker not in self._fallback_alerted:
-            self._fallback_alerted.add(ticker)
-            message = (f"{ticker}: no entry ATR on record — the mechanical stop is "
-                       f"armed on live ATR after {min_bars} session bars.")
-            log.warning(message)
-            if self._alert:
-                self._alert(message)
-        return live
+        value = self._completed_session_atr(ticker, now, config)
+        if value is not None:
+            return value
+        self._notify_unarmed(ticker, "no entry ATR on record")
+        return None
 
-    def _backfill_atr(self, ticker: str) -> float | None:
-        created = first_buy_order_at(self._store, ticker)
-        if created is None:
+    def _persisted_anchor(self, ticker: str) -> float | None:
+        for rec in self._store.query(type="thesis_update", subject=ticker, limit=1000):
+            if rec.payload.get("flag") == "anchor_armed":
+                value = positive_atr(rec.payload.get("entry_atr"))
+                if value is not None:
+                    return value
+        return None
+
+    def _completed_session_atr(self, ticker: str, now: datetime,
+                               config: ConfigSnapshot) -> float | None:
+        if self._calendar is None:
             return None
-        rec = self._store.latest("leaderboard_snapshot", ticker, as_of=created)
+        session_date = self._calendar.trading_session_date(now)
+        session = self._calendar.scheduled_session(session_date)
+        start, close = session.open_dt(), session.close_dt()
+        if start is None or close is None:
+            return None
+        if now < close:
+            session_date = self._calendar.previous_trading_day(session_date)
+            session = self._calendar.scheduled_session(session_date)
+            start, close = session.open_dt(), session.close_dt()
+        if start is None or close is None:
+            return None
+        by_bar: dict[Any, float] = {}
+        for rec in self._store.query(type="leaderboard_snapshot", subject=ticker,
+                                     include_superseded=True, limit=10000):
+            if not (start <= rec.recorded_at <= close):
+                continue
+            atr = positive_atr(
+                ((rec.payload.get("detail") or {}).get("features") or {}).get("atr"))
+            if atr is None:
+                continue
+            bar_end = rec.payload.get("bar_end")
+            by_bar[bar_end] = max(atr, by_bar.get(bar_end, 0.0))
+        min_bars = int(config.get("leaderboard.features.min_bars", 3))
+        if len([b for b in by_bar if b is not None]) < min_bars:
+            return None
+        value = max(by_bar.values())
+        thesis = self._thesis.active(ticker)
+        self._store.append(
+            "thesis_update",
+            {"thesis_id": thesis.id if thesis else None, "ticker": ticker,
+             "flag": "anchor_armed", "entry_atr": value,
+             "source": "completed_session", "session_date": session_date.isoformat()},
+            producer="orchestrator", subject=ticker, recorded_at=now)
+        if ticker not in self._armed_alerted:
+            self._armed_alerted.add(ticker)
+            self._notify(
+                ticker, f"no entry ATR on record — the mechanical stop is armed on "
+                        f"the completed {session_date} session's max ATR ({value:.4g}) "
+                        f"after {min_bars} bars")
+        return value
+
+    def _notify_unarmed(self, ticker: str, why: str) -> None:
+        if ticker in self._unarmed_alerted:
+            return
+        self._unarmed_alerted.add(ticker)
+        self._notify(ticker, f"{why} — the mechanical ATR stop stays unarmed; "
+                             "reviews and the time stop still protect the position")
+
+    def _notify(self, ticker: str, detail: str) -> None:
+        message = f"{ticker}: {detail}."
+        log.warning(message)
+        if self._alert:
+            self._alert(message)
+
+    def _backfill_atr(self, ticker: str, *, as_of: datetime) -> float | None:
+        rec = self._store.latest("leaderboard_snapshot", ticker, as_of=as_of)
         value = ((rec.payload.get("detail") or {}).get("features") or {}).get("atr") \
             if rec is not None else None
         return positive_atr(value)

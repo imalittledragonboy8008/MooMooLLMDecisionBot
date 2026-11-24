@@ -38,6 +38,10 @@ from .validation import ProposalValidator, validate_agent_output
 
 log = logging.getLogger(__name__)
 
+# A retried horizon review gets a full cycle window to appear before the next
+# request; rapid retries burned three requests in 76 seconds on 2026-11-23.
+HORIZON_RETRY_SPACING = timedelta(minutes=5)
+
 
 class _CycleBudgetExceeded(Exception):
     """The cycle's own token allowance (§12) is spent — abandon, don't dispatch."""
@@ -97,12 +101,13 @@ def first_buy_fill(store: EvidenceStore, ticker: str) -> datetime | None:
     return min(fills) if fills else None
 
 
-def first_buy_order_at(store: EvidenceStore, ticker: str) -> datetime | None:
-    """Creation time of the first buy order (not the fill): entry anchors must
-    be read from data the bot saw before it committed to the trade."""
+def latest_buy_order_at(store: EvidenceStore, ticker: str) -> datetime | None:
+    """Creation time of the latest buy order (not the fill): an entry anchor
+    must come from data the bot saw before it committed to the current entry
+    epoch, so a later re-entry reads that epoch's snapshot, not an older one."""
     times = [rec.recorded_at for rec in store.query(type="order", limit=10000)
              if rec.payload.get("ticker") == ticker and rec.payload.get("side") == "buy"]
-    return min(times) if times else None
+    return max(times) if times else None
 
 
 def session_bars_held(fill_at: datetime, now: datetime,
@@ -296,8 +301,19 @@ class ThesisLog:
         # the first anchor survives renews and scale-ups: avg_cost moves, but
         # the volatility the entry was sized against must not drift with the day
         anchor = positive_atr(prior.payload.get("entry_atr") if prior else None)
-        if anchor is None:
+        opening = entry or payload.get("action") in ("buy", "add")
+        if anchor is None and entry:
             anchor = positive_atr(entry_atr)
+        elif anchor is None and not opening and latest_buy_order_at(self._store, ticker) is None:
+            # carried without a bot buy: the latest positive anchor is the only
+            # entry-era record, so recover it; a buy (whose order is written
+            # after this thesis) and a bought name must instead backfill from
+            # their own order epoch at read time
+            for rec in self._store.query(type="thesis", subject=ticker,
+                                         include_superseded=True, limit=1000):
+                anchor = positive_atr(rec.payload.get("entry_atr"))
+                if anchor is not None:
+                    break
         thesis = Thesis(
             ticker=ticker, thesis_text=payload["thesis"], assumptions=[],
             supporting_evidence_ids=list(payload.get("thesis_evidence_ids", [])),
@@ -434,7 +450,8 @@ class Orchestrator:
                     config_snapshot=config.as_dict(), evidence_ids=evidence_ids,
                     ticker=cycle.ticker, recorded_at=started_at)
                 self._transition(cyc, "abandoned", actor="orchestrator",
-                                 reason="cost governor: token budget exhausted — no new cycles (§12)")
+                                 reason="cost governor: token budget exhausted — no new cycles (§12)",
+                                 extra={"budget_exhausted": True})
                 self._notify(f"Skipped {cycle.ticker}: the AI budget for new "
                              "research is used up — no trade decision made.")
                 return
@@ -464,10 +481,11 @@ class Orchestrator:
                 context = {**context, "analyst_outputs": self._run_analysts(cyc, context)}
                 raw = self._dispatch(cyc, "research_decision", "propose", context)
             except _CycleBudgetExceeded as exc:
-                self._abandon(cyc, f"cost governor: {exc} (§12)")
+                self._abandon(cyc, f"cost governor: {exc} (§12)", budget_exhausted=True)
                 return
             except AgentError as exc:
-                self._abandon(cyc, f"research agent failed: {exc}")
+                self._abandon(cyc, f"research agent failed: {exc}",
+                              budget_exhausted="token budget exhausted" in str(exc).lower())
                 return
             if isinstance(raw, dict):
                 # §12: the proposal is auditable even when it later fails
@@ -477,7 +495,7 @@ class Orchestrator:
                 if raw is not _STOP:
                     self._finish(cyc, raw, started_at)
             except _CycleBudgetExceeded as exc:
-                self._abandon(cyc, f"cost governor: {exc} (§12)")
+                self._abandon(cyc, f"cost governor: {exc} (§12)", budget_exhausted=True)
         finally:
             self._persist_usage(cyc)
 
@@ -658,7 +676,8 @@ class Orchestrator:
         self._append_proposal(cyc, anchored)
         return anchored
 
-    def _transition(self, cyc: _Cycle, to_state: str, *, actor: str, reason: str) -> bool:
+    def _transition(self, cyc: _Cycle, to_state: str, *, actor: str, reason: str,
+                    extra: dict[str, Any] | None = None) -> bool:
         """Append a legal transition; a terminal decision (operator kill/flatten
         mid-cycle) or an illegal one stops the cycle instead of escaping run()."""
         current = current_state(self._store, cyc.decision_id)
@@ -668,7 +687,7 @@ class Orchestrator:
             return False
         try:
             append_transition(self._store, cyc.decision_id, to_state, actor=actor,
-                              reason=reason, recorded_at=self._now())
+                              reason=reason, extra=extra, recorded_at=self._now())
         except SchemaError as exc:
             log.error("decision %s: transition to %s rejected: %s",
                       cyc.decision_id, to_state, exc)
@@ -677,8 +696,11 @@ class Orchestrator:
             return False
         return True
 
-    def _abandon(self, cyc: _Cycle, reason: str) -> None:
-        if self._transition(cyc, "abandoned", actor="orchestrator", reason=reason):
+    def _abandon(self, cyc: _Cycle, reason: str, *,
+                 budget_exhausted: bool = False) -> None:
+        extra = {"budget_exhausted": True} if budget_exhausted else None
+        if self._transition(cyc, "abandoned", actor="orchestrator", reason=reason,
+                            extra=extra):
             self._notify(f"Skipped {cyc.ticker}: {reason}.")
 
     def _append_proposal(self, cyc: _Cycle, payload: dict) -> None:
@@ -957,8 +979,11 @@ class Orchestrator:
         `lead_minutes` early so the review cycle wins its race against the
         mechanical time stop, which only acts after a hard grace past
         review_by. A request whose cycle was abandoned before producing a
-        proposal (cost governor, cooldown, validation) is retried, up to
-        max_retries requests per thesis."""
+        proposal (cooldown, validation, schema) is retried, up to max_retries
+        requests per thesis. A request killed by the token budget is not a
+        failed review: it neither counts against the cap nor spends a retry
+        while the budget is exhausted, and requests are spaced so a cycle has
+        time to appear before the next is appended."""
         now = self._now()
         if not self._calendar.is_trading_day(to_et(now).date()):
             return []
@@ -974,8 +999,9 @@ class Orchestrator:
             thesis = self._thesis.active(ticker)
             if thesis is None:
                 continue
-            attempts = requests.get(thesis.id, [])
-            if attempts and not self._horizon_retry_due(thesis.id, attempts, max_attempts):
+            attempts = sorted(requests.get(thesis.id, []), key=lambda r: r.recorded_at)
+            if attempts and not self._horizon_retry_due(
+                    thesis.id, attempts, max_attempts, now):
                 continue
             review_by = thesis.payload.get("review_by")
             if not review_by or parse_utc(review_by) > now + lead:
@@ -995,30 +1021,60 @@ class Orchestrator:
                         "horizon": thesis.payload.get("horizon"), "review_by": review_by})
         return due
 
-    def _horizon_retry_due(self, thesis_id: str, attempts: list, max_attempts: int) -> bool:
-        """Retry only a request whose decision was abandoned WITHOUT a proposal
-        (governor/cooldown/validation abandon). A completed hold/no-action also
-        ends abandoned but appends a proposal — that review was answered."""
-        if len(attempts) >= max_attempts:
+    def _horizon_retry_due(self, thesis_id: str, attempts: list, max_attempts: int,
+                           now: datetime) -> bool:
+        """Retry only after the last request's cycle has had time to appear, and
+        never while the shared budget is spent. A budget-killed request is not
+        a failed review, so it does not consume the per-thesis cap."""
+        if self._client.ledger.remaining() <= 0:
             return False
-        decision = self._latest_review_decision(thesis_id, attempts[-1].recorded_at)
+        last = attempts[-1]
+        if now - last.recorded_at < HORIZON_RETRY_SPACING:
+            return False
+        decisions = self._review_decisions(thesis_id)
+        if self._counted_reviews(attempts, decisions) >= max_attempts:
+            return False
+        decision = self._decision_for_attempt(attempts, len(attempts) - 1, decisions)
         if decision is None:
-            return False  # request still queued/running — never double-fire
+            return True  # the request never became a cycle; retry it uncounted
         if current_state(self._store, decision.id) != "abandoned":
             return False
         return self._store.latest("proposal", subject=decision.id) is None
 
-    def _latest_review_decision(self, thesis_id: str, since: datetime):
-        found = None
+    def _review_decisions(self, thesis_id: str) -> list:
+        found = []
         for rec in self._store.query(type="decision", limit=10000):
-            if rec.recorded_at < since:
-                continue
             triggers = (rec.payload.get("trigger") or {}).get("triggers") or []
             if any(isinstance(t, dict) and t.get("kind") == "horizon_review"
                    and t.get("thesis_id") == thesis_id for t in triggers):
-                if found is None or rec.recorded_at > found.recorded_at:
-                    found = rec
+                found.append(rec)
         return found
+
+    def _decision_for_attempt(self, attempts: list, index: int, decisions: list):
+        """The earliest review decision belonging to this request's window."""
+        start = attempts[index].recorded_at
+        end = attempts[index + 1].recorded_at if index + 1 < len(attempts) else None
+        matches = [d for d in decisions if d.recorded_at >= start
+                   and (end is None or d.recorded_at < end)]
+        return min(matches, key=lambda d: d.recorded_at) if matches else None
+
+    def _counted_reviews(self, attempts: list, decisions: list) -> int:
+        count = 0
+        for i in range(len(attempts)):
+            decision = self._decision_for_attempt(attempts, i, decisions)
+            if decision is not None and not self._budget_killed(decision):
+                count += 1
+        return count
+
+    def _budget_killed(self, decision) -> bool:
+        for tr in self._store.query(type="decision_transition", subject=decision.id,
+                                    limit=100):
+            if tr.payload.get("to_state") != "abandoned":
+                continue
+            if tr.payload.get("budget_exhausted") is True:
+                return True
+            return "token budget exhausted" in str(tr.payload.get("reason", "")).lower()
+        return False
 
     def _notify(self, message: str) -> None:
         log.info(message)
