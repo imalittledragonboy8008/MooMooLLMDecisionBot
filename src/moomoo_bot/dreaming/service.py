@@ -112,7 +112,8 @@ class DreamService:
             batches_ok += 1
             cases_reviewed += len(batch)
             case_ids = [case.decision_id for case in batch]
-            evidence_ids = [item["id"] for case in batch for item in case.evidence]
+            evidence_ids = list(dict.fromkeys(
+                eid for case in batch for eid in case.supplied_ids + case.cited_ids))
             validated = validate_reviewer_output(
                 raw, case_ids=case_ids, evidence_ids=evidence_ids,
                 tickers=[case.ticker for case in batch])

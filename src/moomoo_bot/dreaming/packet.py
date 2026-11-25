@@ -1,17 +1,19 @@
 """Point-in-time review packets for the offline dreaming pass.
 
 A case reconstructs what the bot could actually see when a decision was made:
-the immutable interpretation records the decision was handed (admitted
-strictly before the decision), the proposal it produced with its cited
-evidence, and the terminal transition that closed it. What happened afterwards
-— order fills and the subsequent price path — lives in a separate
-``retrospective`` section and was never visible to the decision agents.
+the evidence the decision was handed (interpretation summaries plus raw
+source-item IDs, admitted strictly before the decision), the proposal it
+produced with its cited evidence, and the terminal transition that closed it.
+What happened afterwards — order fills and the subsequent price path — lives
+in a separate ``retrospective`` section and was never visible to the decision
+agents.
 
-If a supplied interpretation is missing, was admitted at/after the decision, or
-a cited ID is outside the supplied set, the case is skipped: the review must
-not claim the model ignored evidence it may never have seen. Full article text
-was not shown to the agents; it is included as reviewer-only provenance so a
-reviewer can check whether headlines trace back to one announcement.
+If a supplied record is missing or was admitted at/after the decision, or a
+cited record does not exist or postdates the decision, the case is skipped:
+the review must not claim the model ignored evidence it may never have seen.
+Full article text is not shown in the packet; it is included as
+reviewer-only provenance so a reviewer can check whether headlines trace back
+to one announcement.
 """
 
 from __future__ import annotations
@@ -228,25 +230,45 @@ def _build_case(store: EvidenceStore, decision: Record, terminal: Record,
         raise PacketError("proposal_incomplete")
 
     cited = _str_list(proposal_payload.get("thesis_evidence_ids"))
-    extra_cited = _str_list(proposal_payload.get("cited_evidence_ids"))
+    extra_cited = proposal_payload.get("cited_evidence_ids")
+    if extra_cited is None:
+        extra_cited = []
+    else:
+        extra_cited = _str_list(extra_cited)
     if cited is None or extra_cited is None:
         raise PacketError("cited_evidence_ids_missing")
     cited_set = set(cited) | set(extra_cited)
-    unknown = sorted(cited_set - set(supplied))
-    if unknown:
-        raise PacketError("cited_evidence_not_supplied", ",".join(unknown))
+    # a proposal may cite evidence from its wider context, not just the
+    # trigger packet; require it to exist and predate the decision
+    outside = sorted(cited_set - set(supplied))
+    for evidence_id in outside:
+        record = store.get(evidence_id)
+        if record is None:
+            raise PacketError("cited_evidence_not_supplied", evidence_id)
+        if record.recorded_at >= decided_at:
+            raise PacketError("cited_evidence_admitted_after_decision", evidence_id)
 
     notes: list[str] = []
+    if outside:
+        notes.append(f"{len(outside)} cited record(s) are outside the supplied "
+                     "packet; listed by ID only")
     evidence: list[dict[str, Any]] = []
+    other_supplied = 0
     for evidence_id in supplied:
         record = store.get(evidence_id)
-        if record is None or record.type != "interpretation":
+        if record is None:
             raise PacketError("evidence_record_missing", evidence_id)
         if record.recorded_at >= decided_at:
             raise PacketError("evidence_admitted_after_decision", evidence_id)
+        if record.type != "interpretation":
+            other_supplied += 1
+            continue
         evidence.append(_evidence_view(
             store, record, cited=evidence_id in cited_set,
             decision_at=decided_at, notes=notes))
+    if other_supplied:
+        notes.append(f"{other_supplied} supplied record(s) are raw source "
+                     "items, not interpreted summaries; listed by ID only")
 
     trigger = payload.get("trigger") if isinstance(payload.get("trigger"), dict) else {}
     retrospective = {
