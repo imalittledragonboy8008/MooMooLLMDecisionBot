@@ -8,6 +8,7 @@ from pathlib import Path
 
 from helpers import add_news, config_with, store
 from moomoo_bot.store.decision_log import append_transition, create_decision
+from moomoo_bot.store.schemas import Proposal
 from test_mechanical_exits import carry, make_env, repriced, seed_thesis
 
 spec = importlib.util.spec_from_file_location(
@@ -98,8 +99,10 @@ def test_cli_exit_code_reflects_broken_links(tmp_path, capsys):
 
 def test_mechanical_exit_store_audits_green_and_still_fails_a_broken_link(tmp_path):
     """A mechanical ATR exit has no agent proposal; the mechanical path writes a
-    linked exit/full_close proposal so the strict audit passes. A genuinely
-    broken order→decision link must still fail."""
+    linked exit/full_close proposal so the strict audit passes, and the stored
+    record re-validates against the proposal schema (a consumer rebuilding
+    Proposal(**payload) must accept it). A genuinely broken order→decision link
+    must still fail."""
     from moomoo_bot.store.store import EvidenceStore
     path = tmp_path / "mechanical.sqlite3"
     env = make_env(store_path=path)
@@ -113,7 +116,11 @@ def test_mechanical_exit_store_audits_green_and_still_fails_a_broken_link(tmp_pa
     assert proposal is not None
     assert proposal.payload["action"] == "exit"
     assert proposal.payload["full_close"] is True
+    assert proposal.payload["reason"] == "atr_stop"
+    assert proposal.payload["quantity"] > 0
     assert proposal.payload["confidence"] == 1.0
+    rebuilt = Proposal(**proposal.payload)
+    rebuilt.validate(max_position_pct=0.25)  # schema-valid store record
     env.store.close()
 
     assert audit.main(["--store", str(path)]) == 0

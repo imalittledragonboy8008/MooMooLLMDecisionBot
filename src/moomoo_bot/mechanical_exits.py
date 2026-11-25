@@ -57,7 +57,7 @@ from .config import ConfigSnapshot
 from .orchestrator import ThesisLog, latest_buy_order_at, positive_atr
 from .portfolio import PortfolioState
 from .store.decision_log import current_state
-from .store.schemas import TERMINAL_DECISION_STATES
+from .store.schemas import TERMINAL_DECISION_STATES, Proposal
 from .store.store import EvidenceStore
 
 log = logging.getLogger(__name__)
@@ -205,16 +205,18 @@ class MechanicalExits:
             ticker, quantity, priority="risk", reason=reason, full_close=True)
         # A deterministic exit has no agent proposal, but the trace audit walks
         # order -> decision -> proposal. Record the decision's intent explicitly
-        # (action exit, full close, confidence 1.0) so audit stays strict rather
-        # than carving out an exemption for mechanical exits.
+        # so audit stays strict rather than carving out an exemption for
+        # mechanical exits, and validate it against the persisted proposal
+        # schema so any consumer can re-validate the store record.
+        payload = Proposal(
+            action="exit", ticker=ticker, target_weight=0.0,
+            thesis=f"mechanical {reason}: the exit rule fired",
+            thesis_evidence_ids=[], cited_evidence_ids=[],
+            invalidation=f"{reason} no longer applies", horizon="intraday",
+            confidence=1.0, full_close=True, reason=reason, quantity=quantity,
+        ).to_payload()
         self._store.append(
-            "proposal",
-            {"action": "exit", "ticker": ticker, "target_weight": 0.0,
-             "thesis": f"mechanical {reason}: the exit rule fired",
-             "thesis_evidence_ids": [], "cited_evidence_ids": [],
-             "invalidation": f"{reason} no longer applies",
-             "horizon": "intraday", "confidence": 1.0, "full_close": True,
-             "reason": reason, "quantity": quantity},
+            "proposal", payload,
             producer="mechanical_exits", subject=did, recorded_at=self._now(),
             links=[{"rel": "decision", "id": did}])
         self._authored[ticker] = {"decision_id": did, "reason": reason,
