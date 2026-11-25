@@ -532,6 +532,7 @@ runtime:
   tick_seconds: 15
   max_cycles_per_tick: 8      # a tick stays bounded even if the queue refills
   cycles_budget_seconds: 360  # wall-time cap for cycles per tick; keeps quote refreshes and bar closes flowing
+  cycle_start_reserve_seconds: 150  # don't start a cycle with less wall time left — it would only hit the deadline
   feed_scan_limit: 200        # newest feed items examined per poll for unprocessed ones
   feed_interpret_seconds: 120 # per-tick LLM budget; a backlog drains over later ticks
 

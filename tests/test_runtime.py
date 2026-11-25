@@ -518,6 +518,23 @@ def test_cycle_budget_stops_after_the_first_cycle(env):
     assert len(rt.triggers._queued) == 1
 
 
+def test_a_cycle_without_room_to_finish_waits_for_the_next_tick(env):
+    rt = make_runtime(env, config=config_with(
+        universe__tickers=TICKERS, runtime__cycles_budget_seconds=2.0,
+        runtime__cycle_start_reserve_seconds=1.5))
+    rt.start()
+    for ticker in ("NVDA", "AMD"):
+        rt.triggers.request_cycle(ticker, {"kind": "interpretation"})
+
+    def slow_cycle(cycle, *, deadline=None):
+        time.sleep(0.8)  # leaves less than the 1.5s start reserve
+        rt.triggers.cycle_done(cycle.cycle_id)
+
+    rt.orchestrator.run = slow_cycle
+    assert len(rt.run_cycles()) == 1
+    assert len(rt.triggers._queued) == 1  # the second cycle was never consumed
+
+
 def test_a_long_cycle_cannot_starve_a_queued_entry(env):
     rt = make_runtime(env, config=config_with(
         universe__tickers=TICKERS, runtime__cycles_budget_seconds=0))

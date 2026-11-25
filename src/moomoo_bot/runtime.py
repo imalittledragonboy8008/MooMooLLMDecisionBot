@@ -617,16 +617,20 @@ class Runtime:
         no quote refresh or bar close for 19 minutes during a live soak.
         The budget is wall time; at least one cycle always starts. Each cycle
         gets the remaining budget as a hard agent deadline, so one slow cycle
-        cannot itself hold entries/exits for the whole tick."""
+        cannot itself hold entries/exits for the whole tick. A cycle with less
+        than `cycle_start_reserve_seconds` left would only buy deadline
+        failures, so it stays queued for the next tick instead of starting."""
         cap = int(self.config.get("runtime.max_cycles_per_tick", 8))
         budget = float(self.config.get("runtime.cycles_budget_seconds", 240))
+        reserve = float(self.config.get("runtime.cycle_start_reserve_seconds", 150))
         started = time.monotonic()
         deadline = started + budget
         ran: list[str] = []
         for _ in range(max(1, cap)):
-            if ran and time.monotonic() - started >= budget:
-                log.info("cycle budget %.0fs spent — remaining cycles wait for the next tick",
-                         budget)
+            remaining = deadline - time.monotonic()
+            if ran and remaining < reserve:
+                log.info("cycle budget down to %.0fs (< %.0fs reserve) — "
+                         "remaining cycles wait for the next tick", remaining, reserve)
                 break
             cycle = self.triggers.dequeue()
             if cycle is None:
