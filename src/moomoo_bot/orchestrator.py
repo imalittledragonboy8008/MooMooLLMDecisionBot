@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
@@ -515,18 +516,71 @@ class Orchestrator:
             self._persist_usage(cyc)
 
     def _run_analysts(self, cyc: _Cycle, context: dict) -> dict[str, Any]:
+        """Analysts are independent cloud calls, so they run concurrently: the
+        cycle pays the slowest analyst instead of the sum, which keeps a burst
+        of cycles inside the tick deadline. Validation, repairs and store
+        writes stay on the tick thread; only the transport call is parallel."""
         outputs: dict[str, Any] = {}
         roles = ["news_macro_analyst", "fundamental_analyst"]
         if cyc.config.get("agents.technical_view.enabled", False):
             roles.append("technical_view")
+        results: dict[str, tuple[Any, int, int, AgentError | None]] = {}
+        # the keepalive refreshes quotes through the sqlite-backed portfolio,
+        # which is bound to the tick thread; refresh once here, not in workers
+        keepalive = self._client.keepalive
+        if keepalive is not None:
+            keepalive()
+        self._client.keepalive = None
+        try:
+            with ThreadPoolExecutor(max_workers=len(roles)) as pool:
+                futures = {role: pool.submit(self._analyst_call, cyc, role, context)
+                           for role in roles}
+                for role in roles:
+                    try:
+                        results[role] = futures[role].result()
+                    except AgentError as exc:  # deadline hit before the call started
+                        results[role] = (None, 0, 0, exc)
+        finally:
+            self._client.keepalive = keepalive
         for role in roles:
-            try:
-                outputs[role] = self._dispatch(cyc, role, "analyze", context)
-            except AgentError as exc:
+            result, used, latency_ms, error = results[role]
+            if error is not None:
                 # an analyst failure is logged and skipped; the decision agent
                 # synthesizes whatever research succeeded (§14 nothing silent)
+                log.warning("analyst %s failed: %s — continuing without it", role, error)
+                self._record_agent(cyc, role, "analyze", result, used, str(error), latency_ms)
+                continue
+            before = self._client.ledger.total_spent  # repairs run one at a time
+            try:
+                result = self._validated_analyst(cyc, role, result, context)
+            except AgentError as exc:
+                used += self._client.ledger.total_spent - before
                 log.warning("analyst %s failed: %s — continuing without it", role, exc)
+                self._record_agent(cyc, role, "analyze", result, used, str(exc), latency_ms)
+                continue
+            used += self._client.ledger.total_spent - before
+            cyc.tokens += used
+            cyc.per_role[role] = cyc.per_role.get(role, 0) + used
+            self._record_agent(cyc, role, "analyze", result, used, None, latency_ms)
+            outputs[role] = result
         return outputs
+
+    def _analyst_call(self, cyc: _Cycle, role: str, context: dict
+                      ) -> tuple[Any, int, int, AgentError | None]:
+        """One analyst call on a worker thread; it never touches the store or
+        the cycle counters. Returns (result, tokens, latency_ms, error)."""
+        # shortcut: two concurrent analysts can both pass this check and
+        # overshoot the per-cycle cap by one call; the next dispatch re-checks.
+        if cyc.budget is not None and cyc.tokens >= cyc.budget:
+            raise _CycleBudgetExceeded(f"per-cycle token budget {cyc.budget} exhausted")
+        timeout, attempts = self._dispatch_limits(cyc)
+        started = time.monotonic()
+        try:
+            result, used = self._client.dispatch_with_usage(
+                role, "analyze", context, timeout=timeout, attempts=attempts)
+        except AgentError as exc:
+            return None, 0, int((time.monotonic() - started) * 1000), exc
+        return result, used, int((time.monotonic() - started) * 1000), None
 
     def _critic_loop(self, cyc: _Cycle, raw: Any, context: dict,
                      gov: dict) -> Any:

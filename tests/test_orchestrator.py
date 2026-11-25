@@ -2,6 +2,7 @@
 transitions, decision reconstruction from config snapshot, thesis lifecycle (§7/§8/§11/§12)."""
 
 import json
+import threading
 import time
 from copy import deepcopy
 from datetime import datetime, timedelta
@@ -979,6 +980,37 @@ def test_cycle_token_usage_recorded(env):
     assert usage[0]["token_usage"] == 380
     assert usage[0]["per_role"]["critic"] == 80
     assert usage[0]["token_usage"] == e["ledger"].total_spent
+
+
+def test_analysts_run_concurrently(env):
+    e = env
+    original = e["transport"].dispatch
+    lock = threading.Lock()
+    spans = []
+
+    def dispatch(role, task, context, timeout):
+        if task != "analyze":
+            return original(role, task, context, timeout)
+        start = time.monotonic()
+        time.sleep(0.2)  # stand-in for a slow cloud call
+        result = original(role, task, context, timeout)
+        with lock:
+            spans.append((start, time.monotonic()))
+        return result
+
+    keepalive_threads = []
+    e["client"].keepalive = lambda: keepalive_threads.append(threading.get_ident())
+
+    e["transport"].dispatch = dispatch
+    e["orch"].run(e["cycle"])
+    assert len(spans) == 2
+    (start1, end1), (start2, _) = sorted(spans)
+    assert start2 < end1  # the second call began before the first finished
+    # the quote keepalive touches the thread-bound store, so it never runs in a worker
+    assert keepalive_threads and all(t == threading.get_ident() for t in keepalive_threads)
+    assert e["client"].keepalive is not None  # restored after the parallel window
+    probes = [c for _, task, c in e["transport"].contexts if task == "propose"]
+    assert set(probes[0]["analyst_outputs"]) == {"news_macro_analyst", "fundamental_analyst"}
 
 
 def test_per_cycle_budget_abandons(env):

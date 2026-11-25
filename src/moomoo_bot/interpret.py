@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import threading
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any, Protocol
@@ -65,6 +66,7 @@ class BudgetLedger:
             self._day_tz, self._day_start = None, timedelta(0)
         self._day: Any = None
         self._month: Any = None
+        self._lock = threading.Lock()  # parallel analyst calls debit concurrently
         self.day_spent = 0
         self.month_spent = 0
         self.total_spent = 0  # monotonic; never resets on rollover
@@ -81,18 +83,21 @@ class BudgetLedger:
             self.month_spent = 0
 
     def debit(self, tokens: int) -> None:
-        self._roll()
-        self.day_spent += tokens
-        self.month_spent += tokens
-        self.total_spent += tokens
+        with self._lock:
+            self._roll()
+            self.day_spent += tokens
+            self.month_spent += tokens
+            self.total_spent += tokens
 
     def remaining(self) -> int:
-        self._roll()
-        return min(self._daily - self.day_spent, self._monthly - self.month_spent)
+        with self._lock:
+            self._roll()
+            return min(self._daily - self.day_spent, self._monthly - self.month_spent)
 
     def fraction_used(self) -> float:
-        self._roll()
-        return max(self.day_spent / self._daily, self.month_spent / self._monthly)
+        with self._lock:
+            self._roll()
+            return max(self.day_spent / self._daily, self.month_spent / self._monthly)
 
 
 class AgentTransport(Protocol):
@@ -117,23 +122,33 @@ class QcaClient:
         # Agent waits run for minutes inside the synchronous tick; refreshing
         # the portfolio snapshot between attempts keeps quote gaps bounded.
         self.keepalive = keepalive
+        self._keepalive_lock = threading.Lock()
 
     def dispatch(self, role: str, task: str, context: dict[str, Any], *,
                  timeout: float, attempts: int | None = None) -> dict[str, Any]:
         """Hard timeout per attempt; `retries` retries then AgentError (abstain).
         A caller with a wall-clock deadline passes `attempts=1`: a retry could
         overrun the tick that entries and exits are waiting on."""
+        return self.dispatch_with_usage(role, task, context, timeout=timeout,
+                                        attempts=attempts)[0]
+
+    def dispatch_with_usage(self, role: str, task: str, context: dict[str, Any], *,
+                            timeout: float,
+                            attempts: int | None = None) -> tuple[dict[str, Any], int]:
+        """Same contract as dispatch(), returning this call's token usage so
+        parallel callers can account it without diffing the shared ledger."""
         tries = self._retries + 1 if attempts is None else max(1, int(attempts))
         last: Exception | None = None
         for _ in range(tries):
             if self.ledger.remaining() <= 0:
                 raise AgentError("token budget exhausted")
             if self.keepalive is not None:
-                self.keepalive()
+                with self._keepalive_lock:  # one quote refresh at a time
+                    self.keepalive()
             try:
                 result, usage = self._transport.dispatch(role, task, context, timeout)
                 self.ledger.debit(usage)
-                return result
+                return result, usage
             except AgentError as exc:
                 last = exc
                 log.warning("agent %s attempt failed: %s", role, exc)
