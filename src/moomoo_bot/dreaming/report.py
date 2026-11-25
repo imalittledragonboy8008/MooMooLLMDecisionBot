@@ -293,9 +293,9 @@ def render_report(*, run: dict[str, Any], selection: Selection, merge: dict[str,
         "floor, carried a proposal with a thesis, and have a fully "
         "reconstructable supplied-evidence packet can be reviewed; all others "
         "are counted in the skip list above.",
-        "- The agents saw only the interpreted summaries shown here. Full item "
-        "text is reviewer-only provenance and may include admission-time gaps; "
-        "it was never visible at decision time.",
+        "- The agents saw the interpreted summaries shown here; raw source "
+        "items are listed by ID only. Provenance text is reviewer-only and may "
+        "include admission-time gaps; it is not proof of what the agent saw.",
         "- Retrospectives use the terminal transition, recorded order states and "
         "completed-bar closes; they are not per-decision trade P&L.",
         "- Staged notes are inert: no code path in this bot injects them into "

@@ -92,20 +92,22 @@ def add_bars(store, ticker, decided_at):
 
 def add_case(store, *, ticker="AAPL", decide_at=T0, close=True,
              close_state="filled", close_at=None, evidence_at=None,
-             cited=None, with_order=False):
+             cited=None, extra_cited=(), with_order=False):
     interp_id = add_interpretation(
         store, ticker=ticker, recorded_at=evidence_at or decide_at - timedelta(minutes=20))
+    source_id = store.get(interp_id).payload["source_item_id"]
     decision_id = create_decision(
         store, producer="orchestrator", trigger={"kind": "leaderboard_entry"},
-        config_snapshot=CFG.as_dict(), evidence_ids=[interp_id], ticker=ticker,
-        recorded_at=decide_at)
+        config_snapshot=CFG.as_dict(), evidence_ids=[interp_id, source_id],
+        ticker=ticker, recorded_at=decide_at)
     store.append(
         "proposal",
         {"action": "buy", "ticker": ticker, "target_weight": 0.05,
          "thesis": "Orders are recovering and margins should expand through the quarter.",
          "thesis_evidence_ids": cited if cited is not None else [interp_id],
          "invalidation": "Bookings fall below the prior quarter.",
-         "horizon": "weeks", "confidence": 0.62, "cited_evidence_ids": [],
+         "horizon": "weeks", "confidence": 0.62,
+         "cited_evidence_ids": list(extra_cited) if extra_cited is not None else None,
          "reference_price": 100.0},
         producer="orchestrator", subject=decision_id,
         recorded_at=decide_at + timedelta(minutes=1))
@@ -213,6 +215,38 @@ def test_packet_skips_cited_evidence_not_supplied():
     add_case(s, cited=["evidence-from-elsewhere"])
     selection = build_review_packet(s, cutoff=CUTOFF, max_cases=10)
     assert selection.report["skipped"] == {"cited_evidence_not_supplied": 1}
+
+
+def test_packet_accepts_source_items_and_citations_outside_the_packet():
+    s = store()
+    other_id = add_interpretation(s, ticker="AAPL",
+                                  recorded_at=T0 - timedelta(minutes=30))
+    decision_id, interp_id = add_case(s, cited=[other_id])
+    selection = build_review_packet(s, cutoff=CUTOFF, max_cases=10)
+    assert selection.report["included_case_ids"] == [decision_id]
+    case = selection.cases[0]
+    assert [item["id"] for item in case.evidence] == [interp_id]
+    assert case.evidence[0]["cited"] is False
+    assert case.cited_ids == [other_id]
+    assert len(case.supplied_ids) == 2
+    assert any("raw source" in note for note in case.packet_notes)
+    assert any("outside the supplied packet" in note for note in case.packet_notes)
+
+
+def test_packet_treats_missing_optional_citations_as_empty():
+    s = store()
+    decision_id, _ = add_case(s, extra_cited=None)
+    selection = build_review_packet(s, cutoff=CUTOFF, max_cases=10)
+    assert selection.report["included_case_ids"] == [decision_id]
+
+
+def test_packet_skips_cited_evidence_after_decision():
+    s = store()
+    late_id = add_interpretation(s, ticker="AAPL",
+                                 recorded_at=T0 + timedelta(minutes=5))
+    add_case(s, cited=[late_id])
+    selection = build_review_packet(s, cutoff=CUTOFF, max_cases=10)
+    assert selection.report["skipped"] == {"cited_evidence_admitted_after_decision": 1}
 
 
 def test_packet_applies_ticker_cap_and_case_cap():
@@ -335,6 +369,17 @@ def test_service_stages_report_only_run(tmp_path):
     assert "report-only" in result["report"]
     assert decision_id in result["report"]
     assert client.calls[0]["case_count"] == 1
+
+
+def test_service_allows_notes_citing_supplied_source_items(tmp_path):
+    s = store()
+    decision_id, interp_id = add_case(s, with_order=True)
+    source_id = s.get(interp_id).payload["source_item_id"]
+    client = FakeClient(proposal_output(decision_id, source_id))
+    service = DreamService(s, CFG, client, now=lambda: CUTOFF,
+                           report_dir=str(tmp_path))
+    result = service.run(cutoff=CUTOFF, min_age_minutes=0)
+    assert result["status"] == "staged"
 
 
 def test_service_audits_failed_reviewer_run(tmp_path):
