@@ -58,8 +58,8 @@ def make_config(**over):
     return ConfigSnapshot(values)
 
 
-def make_env(**over):
-    st = EvidenceStore()
+def make_env(*, store_path=None, **over):
+    st = EvidenceStore(store_path) if store_path is not None else EvidenceStore()
     clock = Clock(DAY.replace(hour=10, minute=0))
     config = make_config(**over)
     session, fake = fake_session()
@@ -258,6 +258,93 @@ def test_carried_holding_arms_from_the_last_completed_session():
     assert fresh._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(1.5)
     repriced(env, 95.2)  # stop from the completed session: 100 - 2.5 x 1.5 = 96.25
     assert [a["reason"] for a in env.mechanical.evaluate()] == ["atr_stop"]
+
+
+def test_armed_completed_session_stop_survives_a_thesis_renewal():
+    """WMT 2026-11-25: armed at 0.33645, a renewal wrote 0.94495 and loosened
+    the stop from 125.45 to 123.93. The armed anchor must stay authoritative."""
+    env = make_env()
+    env.fake.set_price("NVDA", 126.291125)  # avg cost; stop 125.45 at 0.33645
+    carry(env)
+    friday = env.clock() - timedelta(days=3)
+    for atr, minutes in ((0.30, 15), (0.33645, 30), (0.40, 45)):
+        end = friday + timedelta(minutes=minutes)
+        snapshot_row(env, "NVDA", atr, end, bar_end=end, bars=14)
+    assert env.mechanical.evaluate() == []  # quote 126.29 is above the stop
+    assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) == \
+        pytest.approx(0.33645)
+    updates = [r for r in env.store.query(type="thesis_update", subject="NVDA")
+               if r.payload.get("flag") == "anchor_armed"]
+    assert len(updates) == 1
+
+    # post-position renewal with a much larger ATR (16:00:56Z live evidence)
+    env.clock.advance(minutes=1)
+    seed_thesis(env, review_by=env.clock() + timedelta(days=2), entry_atr=0.94495)
+    assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) == \
+        pytest.approx(0.33645)
+
+    repriced(env, 125.44)  # below the armed stop, above the loosened one
+    acted = env.mechanical.evaluate()
+    assert [a["reason"] for a in acted] == ["atr_stop"]
+    assert acted[0]["atr"] == pytest.approx(0.33645)
+    assert acted[0]["stop"] == pytest.approx(125.45)
+
+
+def test_a_new_position_epoch_rearms_from_the_new_completed_session():
+    env = make_env()
+    env.fake.set_price("NVDA", 126.291125)
+    carry(env)
+    friday = env.clock() - timedelta(days=3)
+    for atr, minutes in ((0.30, 15), (0.33645, 30), (0.40, 45)):
+        end = friday + timedelta(minutes=minutes)
+        snapshot_row(env, "NVDA", atr, end, bar_end=end, bars=14)
+    assert env.mechanical.evaluate() == []  # tracks the held position
+    env.clock.advance(minutes=1)
+    seed_thesis(env, review_by=env.clock() + timedelta(days=2), entry_atr=0.94495)
+
+    # the position closes (external sell); the next evaluate sees a flat book
+    env.fake.submit_order(OrderRequest(ticker="NVDA", side="sell", quantity=5,
+                                       order_type="market", client_order_id="close-nvda"))
+    env.portfolio.refresh()
+    assert env.mechanical.evaluate() == []
+    closed = [r for r in env.store.query(type="thesis_update", subject="NVDA")
+              if r.payload.get("flag") == "anchor_epoch_closed"]
+    assert len(closed) == 1
+
+    # reopen as a new carried position after Monday's close: Monday is now the
+    # last COMPLETED session, and the old thesis/anchor belong to a dead epoch
+    env.clock.now = DAY.replace(hour=16, minute=5)
+    env.fake.set_price("NVDA", 120.0)
+    env.fake.submit_order(OrderRequest(ticker="NVDA", side="buy", quantity=5,
+                                       order_type="market", client_order_id="reopen-nvda"))
+    env.portfolio.refresh()
+    for atr, minutes in ((1.0, 45), (1.4, 60), (1.8, 75)):
+        end = DAY.replace(hour=9, minute=30) + timedelta(minutes=minutes)
+        snapshot_row(env, "NVDA", atr, end, bar_end=end, bars=14)
+    assert env.mechanical._entry_atr("NVDA", env.clock(), env.config) == pytest.approx(1.4)
+    arms = [r for r in env.store.query(type="thesis_update", subject="NVDA")
+            if r.payload.get("flag") == "anchor_armed"]
+    assert len(arms) == 2
+    assert arms[0].payload["session_date"] == DAY.date().isoformat()
+
+
+def test_effective_stop_changes_are_recorded_once_with_old_new_and_cause():
+    env = make_env()
+    carry(env)
+    seed_thesis(env, review_by=env.clock() + timedelta(days=2), entry_atr=3.0)
+    assert env.mechanical.evaluate() == []  # initial level: 100 - 2.5 x 3 = 92.5
+    env.clock.advance(minutes=1)
+    seed_thesis(env, review_by=env.clock() + timedelta(days=2), entry_atr=2.0)
+    assert env.mechanical.evaluate() == []  # renewal: 100 - 2.5 x 2 = 95
+    assert env.mechanical.evaluate() == []  # unchanged: no new record
+    levels = [r for r in env.store.query(type="thesis_update", subject="NVDA")
+              if r.payload.get("flag") == "atr_stop_level"]
+    assert len(levels) == 2
+    change = levels[0].payload
+    assert change["previous_stop"] == pytest.approx(92.5)
+    assert change["stop"] == pytest.approx(95.0)
+    assert change["cause"] == "active thesis entry_atr"
+    assert levels[1].payload["previous_stop"] is None
 
 
 def test_completed_session_arm_ignores_half_built_atrs():

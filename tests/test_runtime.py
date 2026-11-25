@@ -32,6 +32,7 @@ from moomoo_bot.interpret import BudgetLedger, QcaClient
 from moomoo_bot.ranking import LeaderboardRow, latest_rows
 from moomoo_bot.runtime import LiveConfig, Runtime, bar_boundary
 from moomoo_bot.store.decision_log import append_transition, create_decision, current_state
+from moomoo_bot.store.schemas import Thesis
 from moomoo_bot.triggers import is_safety_critical
 
 PRICES = {"NVDA": 100.0, "AMD": 120.0, "SPY": 500.0}
@@ -515,6 +516,78 @@ def test_cycle_budget_stops_after_the_first_cycle(env):
     ran = rt.run_cycles()
     assert len(ran) == 1  # the budget is spent: quotes refresh, the next tick resumes
     assert len(rt.triggers._queued) == 1
+
+
+def test_a_long_cycle_cannot_starve_a_queued_entry(env):
+    rt = make_runtime(env, config=config_with(
+        universe__tickers=TICKERS, runtime__cycles_budget_seconds=0))
+    rt.start()
+    rt.triggers.request_cycle("NVDA", {"kind": "interpretation", "priority": 0.9})
+    analysis_id = rt.triggers._queued["NVDA"]["cycle_id"]
+    entry_id: list[str] = []
+    ran: list[str] = []
+
+    def slow_cycle(cycle, *, deadline=None):
+        ran.append(cycle.ticker)
+        if cycle.ticker == "NVDA":
+            time.sleep(0.05)  # consumes the whole tick's cycle budget
+            # the bar-close entry arrives while the analysis cycle is running
+            rt.triggers.request_cycle("AMD", {
+                "kind": "leaderboard_entry", "rank": 1, "percentile": 90.0,
+                "target_weight": 0.05}, lane="slow")
+            entry_id.append(rt.triggers._queued["AMD"]["cycle_id"])
+        else:
+            did = approved(env, "AMD", action="buy", target=0.05)
+            rt.execution.queue_decision(did, priority="entry")
+        rt.triggers.cycle_done(cycle.cycle_id)
+
+    rt.orchestrator.run = slow_cycle
+    assert rt.run_cycles() == [analysis_id]  # the slow analysis cycle holds this tick
+    assert rt.run_cycles() == entry_id  # the entry runs on the very next tick
+    assert ran == ["NVDA", "AMD"]
+    buys = [r for r in env.store.query(type="order", limit=20)
+            if r.payload.get("side") == "buy"]
+    assert len(buys) == 1
+    assert len({r.payload["client_order_id"] for r in buys}) == 1
+
+
+def test_a_stop_exit_reaches_the_broker_before_a_long_cycle(env):
+    rt = make_runtime(env, config=config_with(
+        universe__tickers=TICKERS, runtime__cycles_budget_seconds=0))
+    rt.start()
+    env.fake.submit_order(OrderRequest(ticker="NVDA", side="buy", quantity=50,
+                                       order_type="market", client_order_id="seed-nvda"))
+    rt.portfolio.refresh()
+    # entry ATR 3.0 on a 100 average cost => stop 92.5
+    env.store.append("thesis", Thesis(
+        ticker="NVDA", thesis_text="demand holds", assumptions=[],
+        supporting_evidence_ids=[], invalidation_conditions=["demand falls"],
+        horizon="days", status="active", invalidated_by=None,
+        review_by=to_utc_iso(DAY + timedelta(days=1)), entry_atr=3.0).to_payload(),
+        producer="test", subject="NVDA", recorded_at=env.clock())
+    env.fake.set_price("NVDA", 92.0)
+    rt.portfolio.refresh()
+    rt.triggers.request_cycle("AMD", {"kind": "interpretation", "priority": 0.9})
+    seen: list[tuple[str, int]] = []
+
+    def slow_cycle(cycle, *, deadline=None):
+        sells = [r for r in env.store.query(type="order", limit=20)
+                 if r.payload.get("side") == "sell"]
+        seen.append((cycle.ticker, len(sells)))
+        time.sleep(0.02)
+
+    rt.orchestrator.run = slow_cycle
+    report = rt.tick()
+    assert [a["reason"] for a in report["mechanical_exits"]] == ["atr_stop"]
+    # the sell was authored AND submitted before the slow cycle started
+    assert seen and seen[0][0] == "AMD" and seen[0][1] == 1
+    sells = [r for r in env.store.query(type="order", limit=20)
+             if r.payload.get("side") == "sell"]
+    assert len(sells) == 1
+    rt.tick()  # the position is flat; no duplicate exit
+    sells = [r for r in env.store.query(type="order", limit=20)
+             if r.payload.get("side") == "sell"]
+    assert len(sells) == 1
 
 
 def test_pause_blocks_entries_but_never_a_risk_exit(env):

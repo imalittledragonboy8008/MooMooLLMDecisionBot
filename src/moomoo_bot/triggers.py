@@ -25,6 +25,9 @@ log = logging.getLogger(__name__)
 
 HARD_EVENT_TYPES = frozenset({"filing", "earnings", "guidance", "halt", "corporate_action"})
 
+# review-only cycles yield to every other class at dequeue (§6.4)
+REVIEW_KINDS = frozenset({"scheduled_review", "horizon_review"})
+
 # -- safety-critical vocabulary (§12) ------------------------------------------
 # Closed, typed sets: cost demotion and lateness must never delay these.
 # Safety is never inferred from free text (titles, reasons, summaries).
@@ -312,14 +315,30 @@ class TriggerEngine:
                                 if trigger.get("source_item_id") else set()),
         }
 
+    @staticmethod
+    def _queue_rank(cycle: dict[str, Any]) -> int:
+        """Trigger class order at dequeue: entries first, ordinary work next,
+        review-only cycles last. FIFO inside a class comes from insertion order
+        (sorted is stable). Derived here, so an entry merged into a queued
+        review or analysis cycle upgrades it automatically."""
+        kinds = {t.get("kind") for t in cycle["triggers"]}
+        if "leaderboard_entry" in kinds:
+            return 0
+        if kinds and kinds <= REVIEW_KINDS:
+            return 2
+        return 1
+
     def dequeue(self) -> CycleInput | None:
         """One cycle per ticker in flight, global cap; inputs re-read here, not
-        at enqueue: new evidence included, superseded dropped (§6.4)."""
+        at enqueue: new evidence included, superseded dropped (§6.4). Queued
+        cycles leave by trigger class — entries first, reviews last — so a
+        time-sensitive buy is never stuck behind stale analysis."""
         if len(self._running) >= self._max_cycles:
             return None
         if self.control_state is not None and self.control_state.cycles_blocked():
             return None  # kill cancels queued cycles; pause only blocks entries (§13)
-        for ticker in list(self._queued):
+        for ticker in sorted(self._queued,
+                             key=lambda t: self._queue_rank(self._queued[t])):
             if ticker in self._running:
                 continue
             cycle = self._queued.pop(ticker)

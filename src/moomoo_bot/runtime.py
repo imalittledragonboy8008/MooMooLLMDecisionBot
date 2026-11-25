@@ -615,10 +615,13 @@ class Runtime:
         """Bound the LLM work inside one tick: cycles run synchronously for
         minutes each, and unbounded back-to-back cycles starved the tick loop —
         no quote refresh or bar close for 19 minutes during a live soak.
-        The budget is wall time; at least one cycle always runs."""
+        The budget is wall time; at least one cycle always starts. Each cycle
+        gets the remaining budget as a hard agent deadline, so one slow cycle
+        cannot itself hold entries/exits for the whole tick."""
         cap = int(self.config.get("runtime.max_cycles_per_tick", 8))
         budget = float(self.config.get("runtime.cycles_budget_seconds", 240))
         started = time.monotonic()
+        deadline = started + budget
         ran: list[str] = []
         for _ in range(max(1, cap)):
             if ran and time.monotonic() - started >= budget:
@@ -628,8 +631,11 @@ class Runtime:
             cycle = self.triggers.dequeue()
             if cycle is None:
                 break
-            self.orchestrator.run(cycle)
+            self.orchestrator.run(cycle, deadline=deadline)
             ran.append(cycle.cycle_id)
+            # an entry approved mid-cycle reaches the broker now, not after the
+            # rest of the tick's feed/cycle work
+            self.execution.drain()
             self.portfolio.refresh()  # quotes/state must not age out while cycles hold the tick
         return ran
 
@@ -819,6 +825,10 @@ class Runtime:
         report["mechanical_exits"] = self.mechanical.evaluate(
             skip_time_stop=self.triggers.pending_tickers({"horizon_review"}))
         report["risk"] = self.risk.evaluate()
+        # Exits authored above submit now, not after the slow-lane cycles: a
+        # queued cycle can hold the tick for minutes (live 2026-11-25: a stop
+        # decision at 15:44:33Z only reached the broker after a 240s cycle).
+        self.execution.drain()
         report["cycles"] = self.run_cycles()
         report["contest_end"] = self.maybe_contest_flatten(now=now)
         report["orders"] = self.execution.drain()

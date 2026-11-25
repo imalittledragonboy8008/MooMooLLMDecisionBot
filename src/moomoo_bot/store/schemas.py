@@ -97,7 +97,7 @@ ORDER_TRANSITIONS: dict[str, frozenset[str]] = {
 SENTIMENTS = ("bullish", "bearish", "neutral")
 CATEGORIES = ("earnings", "guidance", "product", "macro", "legal", "personnel", "commentary", "other")
 THESIS_IMPACTS = ("supports", "contradicts", "no_effect")
-ACTIONS = ("buy", "sell", "hold", "no-action")
+ACTIONS = ("buy", "sell", "hold", "no-action", "exit")
 THESIS_STATUSES = ("active", "invalidated", "superseded")
 RISK_TYPES = (
     "price_drawdown", "volume_anomaly", "news_severity", "thesis_contradiction",
@@ -214,6 +214,9 @@ class Proposal:
     confidence: float
     cited_evidence_ids: list[str] = field(default_factory=list)
     reference_price: float | None = None
+    full_close: bool = False            # deterministic exits close the position
+    reason: str | None = None           # atr_stop / time_stop for mechanical exits
+    quantity: float | None = None
 
     def validate(self, max_position_pct: float = 1.0) -> None:
         _require(self.action in ACTIONS, f"bad action {self.action!r}")
@@ -227,6 +230,11 @@ class Proposal:
         if self.action in ("buy", "sell"):
             _require(bool(self.cited_evidence_ids or self.thesis_evidence_ids),
                      "exposure-changing proposal must cite evidence")
+        if self.action == "exit":
+            # deterministic (mechanical) close: no agent path, no citations
+            _require(self.full_close, "an exit proposal must set full_close")
+            _require(self.quantity is None or self.quantity > 0,
+                     "exit quantity must be positive")
         if self.reference_price is not None:
             _require(self.reference_price > 0, "reference_price must be positive")
 
