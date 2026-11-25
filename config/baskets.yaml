@@ -35,28 +35,45 @@ baskets:
     tickers:
     - AAPL
     - AMZN
-    - AVGO
     - BRK.B
     - COST
+    - CSCO
+    - CVX
     - GOOG
     - GOOGL
+    - GS
+    - HD
+    - JNJ
+    - JPM
+    - KO
     - LLY
+    - MA
     - META
     - MSFT
+    - NFLX
+    - QCOM
     - SPCX
     - TSLA
-    - UNH
+    - TXN
     - V
     - WMT
+    - XOM
   high_vol:
     label: High-volatility growth / momentum
     tickers:
+    - ADI
+    - AMAT
     - AMD
     - ANT
+    - ASML
+    - AVGO
+    - CAT
     - CRWD
     - DELL
     - GEV
     - INTC
+    - KLAC
+    - LRCX
     - MRVL
     - MU
     - NVDA
@@ -65,12 +82,17 @@ baskets:
     - PLTR
     - SKHY
     - SNDK
+    - STX
     - TSM
+    - UNH
+    - WDC
   leveraged:
     label: Liquid long 3x ETFs (refreshed daily)
     tickers:
-    - TQQQ
     - SOXL
+    - TQQQ
+    - SPXL
+    - KORU
     - UPRO
 labels:
   SPY:
