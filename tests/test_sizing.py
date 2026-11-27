@@ -387,10 +387,11 @@ def test_hold_reduce_band_never_adds_to_a_holding():
     assert decision.action == "hold" and decision.target_weight == pytest.approx(0.02)
 
 
-def test_hold_reduce_band_opens_no_new_position():
+def test_hold_reduce_band_opens_a_new_position_inside_the_rank_band():
     decision = size_position(ctx(percentile=50.0), CFG)
-    assert decision.action == "skip" and decision.target_weight == 0.0
-    assert "hold/reduce" in decision.reason
+    assert decision.action == "buy"
+    assert decision.target_weight == pytest.approx(0.0328125)
+    assert decision.multiplier == pytest.approx(0.75)
 
 
 def test_below_the_exit_review_percentile_a_holding_is_flagged_not_sold():

@@ -446,11 +446,9 @@ leaderboard:
 
   entry:
     top_n: 10                         # only ranks 1–10 are tradeable; rank 11 is never promoted
-    # 2 consecutive COMPLETED bars is also what enforces the plan's "propose at
-    # bar t+1": a name first ranked at bar t has persistence 1, so it is not
-    # entry_ready and cannot be proposed until bar t+1's close. There is no
-    # separate delay knob — one would be redundant with this gate.
-    consecutive_bars: 2
+    # 1 completed bar in the top_n is enough to be entry_ready. The bar-close
+    # pipeline already refuses to act on a forming bar, so this is not lookahead.
+    consecutive_bars: 1
     max_new_per_bar: 2                # pace entries so one bar cannot spend the day's budget
 
   budget:                             # internal event budget; competition 200/day stays the wall

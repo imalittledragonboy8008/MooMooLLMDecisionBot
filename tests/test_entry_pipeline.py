@@ -810,7 +810,7 @@ def test_an_unranked_name_is_refused(monkeypatch):
     ({"blocked": True, "block_reason": "negative news block"}, "blocked: negative news"),
     ({"rank": 6, "top_n": False}, "outside the tradeable top 5"),
     ({"rank": None}, "outside the tradeable top 5"),
-    ({"entry_ready": False}, "not confirmed for 2 consecutive completed bars"),
+    ({"entry_ready": False}, "not confirmed for 1 consecutive completed bars"),
 ])
 def test_every_rejection_path_names_itself(monkeypatch, over, fragment):
     env = make_env(monkeypatch, cfg=config_with(leaderboard__entry__top_n=5))
@@ -1112,7 +1112,8 @@ def test_the_real_leaderboard_feeds_the_pipeline(monkeypatch):
     from moomoo_bot.ranking import Leaderboard
     from moomoo_bot.scoring import NewsVelocity
 
-    env = make_env(monkeypatch)
+    env = make_env(monkeypatch, cfg=config_with(**BASELINE_RISK,
+                                                leaderboard__entry__consecutive_bars=2))
     names = ("NVDA", "AMD", "TSLA", "MU", "GOOGL")
     recorder = BarRecorder(env.store, env.session, env.config, env.calendar, now=env.clock)
     board = Leaderboard(env.store, env.config, env.baskets, recorder,

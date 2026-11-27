@@ -485,7 +485,8 @@ def test_feeds_and_gate_cover_names_outside_the_seed_universe(tmp_path, env):
 
 
 def test_entry_gate_refuses_an_unconfirmed_rank(env):
-    rt = env.runtime
+    rt = make_runtime(env, config=config_with(
+        universe__tickers=TICKERS, leaderboard__entry__consecutive_bars=2))
     rt.start()
     for ticker in ("NVDA", "AMD"):
         add_news(env.store, f"{ticker} earnings beat revenue estimates", ticker=ticker,
@@ -570,7 +571,8 @@ def test_a_long_cycle_cannot_starve_a_queued_entry(env):
 
 def test_a_stop_exit_reaches_the_broker_before_a_long_cycle(env):
     rt = make_runtime(env, config=config_with(
-        universe__tickers=TICKERS, runtime__cycles_budget_seconds=0))
+        universe__tickers=TICKERS, runtime__cycles_budget_seconds=0,
+        leaderboard__entry__consecutive_bars=2))
     rt.start()
     env.fake.submit_order(OrderRequest(ticker="NVDA", side="buy", quantity=50,
                                        order_type="market", client_order_id="seed-nvda"))

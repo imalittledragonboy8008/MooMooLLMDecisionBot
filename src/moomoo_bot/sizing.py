@@ -14,8 +14,10 @@ Two rules shape the arithmetic:
 - the bot's caps are tighter than the competition's and are applied first, so a
   proposal that reaches validate is already inside the bot's own limits.
 
-Percentile bands: >=70th may add; 40th-70th hold/reduce only; <40th is an exit
-REVIEW flagged for the existing risk tiers, not a forced sell.
+Percentile bands for held names: >=70th may add; 40th-70th hold/reduce only;
+<40th is an exit REVIEW flagged for the existing risk tiers, not a forced
+sell. New entries are gated by the rank band (entry_ready = rank within
+leaderboard.entry.top_n), not by percentile.
 """
 
 from __future__ import annotations
@@ -200,10 +202,7 @@ def size_position(ctx: SizingContext, config: ConfigSnapshot) -> SizingDecision:
 
     desired = min(base * multiplier,
                   float(config.get("leaderboard.sizing.max_target_weight", 0.08)))
-    if ctx.percentile < ADD_FLOOR_PERCENTILE:
-        if current <= 0:
-            return decision("skip", 0.0,
-                            f"percentile {ctx.percentile:.0f} is hold/reduce only: no add")
+    if current > 0 and ctx.percentile < ADD_FLOOR_PERCENTILE:
         desired = min(desired, current)  # 40th-70th: hold/reduce only
     binding = None
     if desired > current:

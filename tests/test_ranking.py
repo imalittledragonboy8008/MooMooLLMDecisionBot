@@ -268,11 +268,11 @@ def test_only_the_top_five_are_flagged(tmp_path):
     assert tail["PLTR"].rank == 7 and not tail["PLTR"].top_n
 
 
-def test_first_bar_is_not_entry_ready(tmp_path):
+def test_first_bar_in_the_rank_band_is_entry_ready(tmp_path):
     env = make_env(tmp_path)
     rows = refresh(env)
     assert all(r.persistence == 1 for r in rows if r.top_n)
-    assert not any(r.entry_ready for r in rows)
+    assert all(r.entry_ready for r in rows if r.top_n)
     assert all("smoothing_window" in r.degraded for r in rows if r.score is not None)
 
 
@@ -303,7 +303,7 @@ def test_streak_resets_when_a_name_leaves_the_top_five(tmp_path):
     rows = refresh(env)
     nvda = by_ticker(rows)["NVDA"]
     assert nvda.rank == 1 and nvda.top_n
-    assert nvda.persistence == 1 and not nvda.entry_ready
+    assert nvda.persistence == 1 and nvda.entry_ready
 
 
 def test_blocked_top_five_leaves_a_hole(tmp_path):
@@ -511,7 +511,7 @@ def test_one_alert_per_refresh(tmp_path):
     refresh(env)
     assert len(env.alerts) == 1
     assert env.alerts[0].startswith("leaderboard ")
-    assert "high_vol:" in env.alerts[0] and "ready=-" in env.alerts[0]
+    assert "high_vol:" in env.alerts[0] and "ready=" in env.alerts[0]
     advance(env)
     refresh(env)
     assert len(env.alerts) == 2 and "ready=" in env.alerts[1]
@@ -534,7 +534,7 @@ def test_summary_reaches_the_operator_notifier(tmp_path):
     board.refresh(snapshot=env.snapshot)
     assert len(sent) == 1
     assert sent[0].startswith("[leaderboard]")
-    assert "high_vol:" in sent[0] and "ready=-" in sent[0]
+    assert "high_vol:" in sent[0] and "ready=" in sent[0]
 
 
 # -- read-only view -----------------------------------------------------------
