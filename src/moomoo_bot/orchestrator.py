@@ -491,7 +491,7 @@ class Orchestrator:
                 evidence_ids + [e["id"] for e in context.get("evidence", []) if "id" in e]))
             cyc.decision_id = create_decision(
                 self._store, producer="orchestrator", trigger=trigger,
-                config_snapshot=config.as_dict(), evidence_ids=evidence_ids,
+                config_snapshot=config.as_dict(), evidence_ids=cyc.available_evidence_ids,
                 ticker=cycle.ticker, recorded_at=started_at)
             try:
                 context = {**context, "analyst_outputs": self._run_analysts(cyc, context)}

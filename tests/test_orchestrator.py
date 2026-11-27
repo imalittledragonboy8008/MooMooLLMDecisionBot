@@ -249,6 +249,19 @@ def test_config_snapshot_embedded(env):
     assert snap["values"]["risk"]["max_position_pct"] == 0.25
 
 
+def test_decision_records_context_evidence_ids(env):
+    e = env
+    cycle = CycleInput(cycle_id="c-context", ticker="NVDA", lane="slow",
+                       interpretation_ids=[], source_item_ids=[],
+                       triggers=[{"kind": "interpretation", "priority": 0.8}])
+    e["orch"].run(cycle)
+    did = e["store"].query(type="decision", limit=1)[0].id
+    recorded = e["store"].get(did).payload["evidence_ids"]
+    # the cycle carried no ids, but the agents were shown context evidence:
+    # the decision record must preserve what was actually supplied to them.
+    assert set(recorded) == {e["iid"], e["sid"]}
+
+
 def test_critic_revision_once_enforced(env):
     e = env
     e["orch"].run(e["cycle"])
