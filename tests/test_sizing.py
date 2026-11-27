@@ -173,7 +173,7 @@ def test_group_headrooms_subtract_the_names_own_current_weight():
                           sector="semiconductors", sector_members=("NVDA", "AMD", "MU")), CFG)
     assert rooms["single_name"] == pytest.approx(0.03)
     assert rooms["basket"] == pytest.approx(0.15 - 0.11)
-    assert rooms["cluster"] == pytest.approx(0.10 - 0.11)          # already over
+    assert rooms["cluster"] == pytest.approx(0.15 - 0.11)          # already over
     assert rooms["cluster_basket"] == pytest.approx(0.09 - 0.11)
     assert rooms["sector"] == pytest.approx(0.25 - 0.11)
 
@@ -184,18 +184,28 @@ def test_singleton_groups_add_no_concentration_cap():
     assert "cluster" not in rooms and "sector" not in rooms
 
 
+def test_sleeve_basket_skips_sector_and_cluster_rooms():
+    rooms = headrooms(ctx(ticker="SPY", basket="broad_etf", sector="broad_market",
+                          sector_members=("SPY", "VTI"), cluster="broad",
+                          cluster_members=("SPY", "VTI"),
+                          basket_members=("SPY", "VTI"), basket_ceiling=0.30), CFG)
+    assert "sector" not in rooms and "cluster" not in rooms
+    assert "cluster_basket" not in rooms
+    assert rooms["basket"] == pytest.approx(0.30)
+
+
 def test_cluster_basket_cap_is_a_fraction_of_the_basket_ceiling():
     rooms = headrooms(ctx(cluster="semis", cluster_members=("NVDA", "AMD"),
                           effective_weights={"AMD": 0.06}), CFG)
     assert rooms["cluster_basket"] == pytest.approx(0.60 * 0.15 - 0.06)
-    assert rooms["cluster"] == pytest.approx(0.10 - 0.06)
+    assert rooms["cluster"] == pytest.approx(0.15 - 0.06)
 
 
 def test_cluster_members_outside_the_basket_still_bind_the_nav_cap():
     rooms = headrooms(ctx(cluster="semis", cluster_members=("NVDA", "AMD", "MU"),
                           basket_members=("NVDA", "AMD"),
                           effective_weights={"AMD": 0.02, "MU": 0.06}), CFG)
-    assert rooms["cluster"] == pytest.approx(0.10 - 0.08)
+    assert rooms["cluster"] == pytest.approx(0.15 - 0.08)
     assert rooms["cluster_basket"] == pytest.approx(0.09 - 0.02)   # MU is not in-basket
     assert rooms["basket"] == pytest.approx(0.15 - 0.02)
 
@@ -275,8 +285,8 @@ def test_single_name_cap_does_not_bind_below_the_target():
 def test_cluster_nav_cap_binds_and_is_named():
     decision = size_position(ctx(cluster="semis", cluster_members=("NVDA", "AMD", "MU"),
                                  basket_members=("NVDA", "AMD"),
-                                 effective_weights={"AMD": 0.02, "MU": 0.06}), CFG)
-    assert decision.target_weight == pytest.approx(0.02)
+                                 effective_weights={"AMD": 0.03, "MU": 0.07}), CFG)
+    assert decision.target_weight == pytest.approx(0.05)
     assert decision.binding == "cluster"
 
 

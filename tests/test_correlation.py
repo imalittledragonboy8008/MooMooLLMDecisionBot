@@ -402,9 +402,19 @@ def test_cluster_factors_carry_the_bot_cap_not_the_static_one():
     env.engine.refresh(["NVDA", "AMD", "MU"])
     groups = {g.name: g for g in cluster_factors(env.store, env.config, env.baskets)}
     assert groups["cluster:AMD"].members == ("AMD", "MU", "NVDA")
-    assert groups["cluster:AMD"].max_weight == pytest.approx(0.10)
+    assert groups["cluster:AMD"].max_weight == pytest.approx(0.15)
     assert groups["sector:semiconductors"].max_weight == pytest.approx(0.25)
     assert isinstance(groups["cluster:AMD"], FactorGroup)
+
+
+def test_sleeve_basket_stays_out_of_dynamic_factor_groups():
+    env = make_env()
+    base = base_returns(60)
+    record(env, "SPY", base)
+    record(env, "VTI", with_rho(base, 0.8))
+    env.engine.refresh(["SPY", "VTI"])
+    assert env.store.latest("correlation_snapshot", "SPY").payload["cluster"]
+    assert cluster_factors(env.store, env.config, env.baskets) == []
 
 
 def test_dynamic_cluster_cap_binds_through_the_existing_wall(monkeypatch):
@@ -417,11 +427,11 @@ def test_dynamic_cluster_cap_binds_through_the_existing_wall(monkeypatch):
     eid = evidence_item(env.store, env.clock)
     seed_position(fake, portfolio, "AMD", 5.0)  # 5 x $120 = 6% of equity
 
-    over = validator.validate(proposal("NVDA", 0.08, eid), "d1", env.clock())
+    over = validator.validate(proposal("NVDA", 0.10, eid), "d1", env.clock())
     assert not over.approved
-    assert any("cluster:AMD" in r and "10.0%" in r for r in over.reasons)
+    assert any("cluster:AMD" in r and "15.0%" in r for r in over.reasons)
     # the static 40% factor cap would have allowed this: the bot cap binds first
-    assert 0.06 + 0.08 < float(env.config.get("risk.max_factor_pct", 0.40))
+    assert 0.06 + 0.10 < float(env.config.get("risk.max_factor_pct", 0.40))
     ok = validator.validate(proposal("NVDA", 0.04, eid), "d2", env.clock())
     assert ok.approved and ok.orders[0]["quantity"] == 4.0
 

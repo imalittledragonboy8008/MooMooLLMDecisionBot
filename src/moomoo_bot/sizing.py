@@ -13,6 +13,8 @@ Two rules shape the arithmetic:
   can never block or force an exit (invariant 5).
 - the bot's caps are tighter than the competition's and are applied first, so a
   proposal that reaches validate is already inside the bot's own limits.
+- a sleeve basket (broad ETFs) is one diversified group: its basket ceiling is
+  the group cap, so sector/cluster rooms are not applied on top of it.
 
 Percentile bands for held names: >=70th may add; 40th-70th hold/reduce only;
 <40th is an exit REVIEW flagged for the existing risk tiers, not a forced
@@ -136,6 +138,7 @@ def headrooms(ctx: SizingContext, config: ConfigSnapshot) -> dict[str, float]:
     weights are used so an ETF's slice of a name counts against that name's
     single-name, sector, cluster and basket room exactly once."""
     caps = config.get("leaderboard.caps", {}) or {}
+    sleeve = ctx.basket in (caps.get("sleeve_baskets") or ())
     weights = dict(ctx.effective_weights)
     weights.setdefault(ctx.ticker, ctx.current_weight)
     basket = tuple(dict.fromkeys(ctx.basket_members))
@@ -151,9 +154,9 @@ def headrooms(ctx: SizingContext, config: ConfigSnapshot) -> dict[str, float]:
         - float(config.get("leaderboard.cash.hard_floor_pct", 0.15)),
         "basket": room(ctx.basket_ceiling, basket),
     }
-    if ctx.sector and len(ctx.sector_members) > 1:
+    if not sleeve and ctx.sector and len(ctx.sector_members) > 1:
         out["sector"] = room(float(caps.get("sector_nav_pct", 0.25)), ctx.sector_members)
-    if ctx.cluster and len(ctx.cluster_members) > 1:
+    if not sleeve and ctx.cluster and len(ctx.cluster_members) > 1:
         out["cluster"] = room(float(caps.get("cluster_nav_pct", 0.10)), ctx.cluster_members)
         out["cluster_basket"] = room(float(caps.get("cluster_basket_fraction", 0.60))
                                      * ctx.basket_ceiling,

@@ -322,11 +322,15 @@ def cluster_factors(store: EvidenceStore, config: ConfigSnapshot,
     caps = config.get("leaderboard.caps", {}) or {}
     cluster_cap = float(caps.get("cluster_nav_pct", 0.10))
     sector_cap = float(caps.get("sector_nav_pct", 0.25))
+    sleeves = set(caps.get("sleeve_baskets") or ())
     snapshot = baskets.current()
     groups: dict[str, FactorGroup] = {}
     by_cluster: dict[str, list[str]] = {}
     by_sector: dict[str, list[str]] = {}
     for ticker, payload in rows.items():
+        assigned = snapshot.baskets_for(ticker)
+        if assigned and assigned[0] in sleeves:
+            continue  # the sleeve's basket ceiling is its group cap
         cid = payload.get("cluster")
         if cid:
             by_cluster.setdefault(cid, []).append(ticker)

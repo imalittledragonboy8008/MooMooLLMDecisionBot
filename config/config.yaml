@@ -427,9 +427,13 @@ leaderboard:
 
   caps:                               # all tighter than the competition wall
     single_name_pct: 0.12             # contest cap (competition allows 0.40)
-    cluster_nav_pct: 0.10
+    cluster_nav_pct: 0.15             # operator-raised 2026-11-27 (was 0.10)
     cluster_basket_fraction: 0.60     # cluster <= 60% of its basket's budget
     sector_nav_pct: 0.25              # also wired into risk.factor_groups enforcement
+    sleeve_baskets: [broad_etf]       # one diversified sleeve: its basket ceiling is
+                                      # the group cap, so sector/cluster rooms do not
+                                      # apply on top; look-through still discounts
+                                      # the stock-side headroom
     look_through: true                # ETF holdings count with direct exposure
 
   sizing:

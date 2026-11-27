@@ -645,7 +645,8 @@ def test_look_through_can_be_disabled_without_touching_the_score(monkeypatch):
 
 
 def test_a_persisted_cluster_binds_the_entry(monkeypatch):
-    env = make_env(monkeypatch, cfg=config_with(leaderboard__ceilings__high_vol=0.35))
+    env = make_env(monkeypatch, cfg=config_with(leaderboard__ceilings__high_vol=0.35,
+                                                leaderboard__caps__cluster_nav_pct=0.10))
     seed(env, "AMD", 50)                                # 6% of the book
     for ticker in ("NVDA", "AMD"):
         env.store.append("correlation_snapshot",
@@ -664,7 +665,8 @@ def test_a_persisted_cluster_binds_the_entry(monkeypatch):
 
 
 def test_an_exhausted_cluster_leaves_the_entry_in_cash(monkeypatch):
-    env = make_env(monkeypatch, cfg=config_with(leaderboard__ceilings__high_vol=0.35))
+    env = make_env(monkeypatch, cfg=config_with(leaderboard__ceilings__high_vol=0.35,
+                                                leaderboard__caps__cluster_nav_pct=0.10))
     seed(env, "AMD", 100)                               # 12% > the 10% cluster cap
     for ticker in ("NVDA", "AMD"):
         env.store.append("correlation_snapshot",
@@ -771,7 +773,8 @@ def test_the_basket_ceiling_binds_across_two_live_entries(monkeypatch):
 
 def test_a_cluster_cap_binds_across_two_live_entries(monkeypatch):
     env = make_env(monkeypatch, cfg=config_with(
-        leaderboard__ceilings__high_vol=0.35, **BASELINE_RISK))
+        leaderboard__ceilings__high_vol=0.35, leaderboard__caps__cluster_nav_pct=0.10,
+        **BASELINE_RISK))
     for ticker in ("NVDA", "AMD"):
         env.store.append("correlation_snapshot",
                          {"ticker": ticker, "cluster": "c1",

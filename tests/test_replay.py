@@ -409,6 +409,7 @@ def test_correlation_spike_binds_cluster_caps_and_excess_goes_to_cash():
     # pin the pre-contest sizing so two names can fit under the 10% cluster cap;
     # the contest profile deliberately fills a whole cluster with one name
     cfg = config_with(leaderboard__ceilings__high_vol=0.5,
+                      leaderboard__caps__cluster_nav_pct=0.10,
                       leaderboard__sizing__risk_per_name_pct=0.0035,
                       leaderboard__sizing__atr_stop_multiple=2.0,
                       leaderboard__sizing__max_target_weight=0.08,
