@@ -493,7 +493,7 @@ agents:                               # IDs/versions are public metadata; creden
   fundamental_analyst: {agent_id: agent_00vvwnkr1npxczgy77lr, agent_version: 1, model: efficient, prompt_version: v1}
   technical_view: {enabled: false, agent_id: agent_00vvwnkyltou8w1q8b74, agent_version: 1, model: efficient, prompt_version: v1}
   portfolio_manager: {agent_id: agent_00vvwnl83xp1cikmghhv, agent_version: 1, model: efficient, prompt_version: v1}
-  research_decision: {agent_id: agent_00vvwnlez6m0woplhdvj, agent_version: 1, model: efficient, prompt_version: v1}
+  research_decision: {agent_id: agent_00vvwnlez6m0woplhdvj, agent_version: 2, model: efficient, prompt_version: v2}
   # revise_min_severity: run the one revision only when the critic's severity
   # reaches this bar, it recommends revision, or it names contradictory evidence.
   critic: {scope: exposure_changing, agent_id: agent_00vvwnln8bh8gdus8m3o, agent_version: 1,
