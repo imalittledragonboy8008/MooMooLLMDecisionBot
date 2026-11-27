@@ -232,13 +232,13 @@ execution:
     slippage_bps: 5.0
 
 budgets:
-  daily_token_budget: 6000000       # ≈300 QCA credits/day at the ~19-20k tokens/credit rate
-  monthly_token_budget: 30000000
+  daily_token_budget: 999999999999    # sentinel = effectively no daily cap (was 6000000 ≈ 300 QCA credits/day)
+  monthly_token_budget: 999999999999  # sentinel = effectively no monthly cap (was 30000000)
   # The daily allowance restarts at this operator-local time (see
   # notifications.operator_timezone), just before the US open, so the session
   # gets the whole day's budget instead of spending it overnight on news.
   day_reset_local: "22:30"
-  per_cycle_token_budget: 150000
+  per_cycle_token_budget: 300000
   # Discretionary research for the same ticker is not re-run inside this window
   # unless the trigger is safety-critical, risk-reducing, or carries evidence
   # ids the last research run did not see. 0 disables the cooldown.
@@ -512,7 +512,7 @@ dreaming:
     enabled: true           # one pass/day; skipped while a staged version awaits approval
     run_after_et: "08:00"
   review:
-    max_cases: 40
+    max_cases: 100000              # sentinel = no per-pass cap (was 40); per_ticker_cap still applies
     per_ticker_cap: 3
     batch_size: 8
     max_evidence_per_case: 20
