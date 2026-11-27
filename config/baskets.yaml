@@ -34,11 +34,12 @@ baskets:
     label: Low-volatility large caps
     tickers:
     - AAPL
+    - ABBV
     - AMZN
     - BRK.B
+    - CAT
     - COST
     - CSCO
-    - CVX
     - GOOG
     - GOOGL
     - GS
@@ -51,10 +52,9 @@ baskets:
     - META
     - MSFT
     - NFLX
+    - PANW
     - QCOM
-    - SPCX
     - TSLA
-    - TXN
     - V
     - WMT
     - XOM
@@ -67,7 +67,6 @@ baskets:
     - ANT
     - ASML
     - AVGO
-    - CAT
     - CRWD
     - DELL
     - GEV
@@ -78,12 +77,13 @@ baskets:
     - MU
     - NVDA
     - ORCL
-    - PANW
     - PLTR
     - SKHY
     - SNDK
+    - SPCX
     - STX
     - TSM
+    - TXN
     - UNH
     - WDC
   leveraged:
