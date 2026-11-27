@@ -302,6 +302,31 @@ def test_adverse_move_abandons_not_force_fits(env):
     assert fake.submit_count == 0
 
 
+def test_stale_entry_state_is_refreshed_before_submission(env):
+    store, clock, config, fake, session, portfolio, engine, alerts = env
+    did = make_approved(store, config, clock)
+    clock.advance(120)  # snapshot stale; submission must refresh, not abandon
+    assert not portfolio.is_fresh()
+    engine.queue_decision(did)
+    assert engine.drain() == ["filled"]
+    assert fake.submit_count == 1
+
+
+def test_entry_still_abandons_when_refresh_cannot_restore_state(env, monkeypatch):
+    store, clock, config, fake, session, portfolio, engine, alerts = env
+    did = make_approved(store, config, clock)
+    clock.advance(120)
+
+    def boom():
+        raise RuntimeError("broker refresh unavailable")
+
+    monkeypatch.setattr(portfolio, "ensure_fresh", boom)
+    engine.queue_decision(did)
+    assert engine.drain() == ["stale_state"]
+    assert current_state(store, did) == "abandoned"
+    assert fake.submit_count == 0
+
+
 def test_state_version_drift_rederives_target(env):
     store, clock, config, fake, session, portfolio, engine, alerts = env
     did = make_approved(store, config, clock, target=0.10)

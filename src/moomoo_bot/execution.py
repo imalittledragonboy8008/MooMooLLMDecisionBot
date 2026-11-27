@@ -313,6 +313,14 @@ class ExecutionEngine:
         else:
             expires_at = now + timedelta(seconds=self._ttl)
 
+        if is_entry and not self._portfolio.is_fresh():
+            # Submission can trail approval past the freshness window; the agent
+            # and validation paths refresh here too, so try once before judging.
+            try:
+                self._portfolio.ensure_fresh()
+            except Exception as exc:  # the stale gate below still decides
+                log.warning("portfolio refresh before entry submission failed: %s", exc)
+
         snapshot = self._portfolio.snapshot()
         quote = snapshot.quotes.get(ticker) if snapshot is not None else None
         fresh = snapshot is not None and self._portfolio.is_fresh() and quote is not None
