@@ -1,0 +1,251 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1520" height="2380" viewBox="0 0 1520 2380" role="img" aria-label="Qoder trading pipeline flowchart">
+<defs>
+  <marker id="arrow" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M0,0 L8,4.5 L0,9 z" fill="#55503F"/></marker>
+  <marker id="arrowDash" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M0,0 L8,4.5 L0,9 z" fill="#8A6A2A"/></marker>
+</defs>
+<rect width="1520" height="2380" fill="#F5F1E8"/>
+<text x="60" y="54" font-size="27" font-weight="600" fill="#191712" font-family="Iowan Old Style, Georgia, 'Times New Roman', serif">From macro feed to submitted order</text>
+<text x="60" y="80" font-size="13" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">Qoder Trading Challenge · end-to-end pipeline · indigo cards are the seven QCA agents; every other step is deterministic code</text>
+<rect x="60" y="95" width="28" height="15" rx="3" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.2"/>
+<text x="96" y="108" font-size="12" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">Deterministic app step</text>
+<rect x="268.6" y="95" width="28" height="15" rx="3" fill="#213E70" stroke="#162F58" stroke-width="1.2"/>
+<text x="304.6" y="108" font-size="12" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">QCA agent · read-only</text>
+<rect x="470.9" y="95" width="28" height="15" rx="3" fill="#E8E3D7" stroke="#A99E8A" stroke-width="1.2"/>
+<text x="506.9" y="108" font-size="12" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">External system</text>
+<rect x="635.4" y="95" width="28" height="15" rx="3" fill="#F3E7C9" stroke="#C6A45C" stroke-width="1.2"/>
+<text x="671.4" y="108" font-size="12" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">Ledger / audit store</text>
+<rect x="831.4" y="95" width="28" height="15" rx="3" fill="#1C1A15" stroke="#1C1A15" stroke-width="1.2"/>
+<text x="867.4" y="108" font-size="12" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">Order submitted</text>
+<line x1="995.9" y1="104" x2="1023.9" y2="104" stroke="#8A6A2A" stroke-width="1.6" stroke-dasharray="6 5"/>
+<text x="1031.9" y="108" font-size="12" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">Feedback / audit loop</text>
+<line x1="60" y1="132" x2="1460" y2="132" stroke="#C4BAA8" stroke-width="1"/>
+<path d="M 710 260 L 710 300" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path d="M 422 260 L 422 482 Q 422 490 414.03970247832007 490.796029752168 L 390 493.2" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="414" y="372" font-size="10.8" fill="#6F6759" font-style="italic" transform="rotate(-90 414 372)" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">broker facts</text>
+<path d="M 710 396 L 710 436" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path d="M 710 536 L 710 576" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path d="M 950 486 L 1014 486 Q 1022 486 1022 494 L 1022 598 Q 1022 606 1029.9914928787896 606.3688381328672 L 1100 609.6" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="958" y="476" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="start" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">admitted items</text>
+<path d="M 950 626 L 1040 626 Q 1048 626 1048 634 L 1048 637 Q 1048 645 1055.9997136248453 645.0676898845179 L 1100 645.44" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="958" y="616" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="start" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">interpretations</text>
+<path d="M 1100 671.2 L 1041.9994123696188 671.9030374258228 Q 1034 672 1034 680 L 1034 760 Q 1034 768 1026 768 L 950 768" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="1042" y="722" font-size="10.8" fill="#6F6759" font-style="italic" transform="rotate(-90 1042 722)" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">bars + evidence</text>
+<path d="M 710 820 L 710 860" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path d="M 710 964 L 710 1004" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path d="M 710 1108 L 710 1148" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path d="M 1140.8 688 L 1135.3517178529796 694.0536468300227 Q 1130 700 1122 700 L 1018 700 Q 1010 700 1010 708 L 1010 1160 Q 1010 1168 1002.0007110163103 1168.1066571864492 L 950 1168.8" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="1018" y="950" font-size="10.8" fill="#6F6759" font-style="italic" transform="rotate(-90 1018 950)" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">evidence into context</text>
+<path d="M 390 519.2 L 416.0022136137668 519.8118167909122 Q 424 520 424 528 L 424 1192 Q 424 1200 432 1200 L 470 1200" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="432" y="900" font-size="10.8" fill="#6F6759" font-style="italic" transform="rotate(-90 432 900)" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">portfolio facts</text>
+<path d="M 710 1252 L 710 1264 Q 710 1272 702 1272 L 498 1272 Q 490 1272 490 1280 L 490 1292" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path d="M 710 1252 L 710 1292" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path d="M 710 1252 L 710 1264 Q 710 1272 718 1272 L 922 1272 Q 930 1272 930 1280 L 930 1292" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path d="M 490 1392 L 490 1404 Q 490 1412 498 1412 L 612 1412 Q 620 1412 618.0597149997093 1419.7611400011626 L 614 1436" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path d="M 710 1392 L 710 1436" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path d="M 930 1392 L 930 1404 Q 930 1412 922 1412 L 808 1412 Q 800 1412 801.9402850002907 1419.7611400011626 L 806 1436" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path d="M 614 1560 L 620 1598" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="636" y="1588" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="start" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">proposal to critique</text>
+<path d="M 830 1560 L 830 1570 Q 830 1578 822 1578 L 758 1578 Q 750 1578 750 1586 L 750 1706 Q 750 1714 758 1714 L 792 1714 Q 800 1714 798.4310709188945 1721.8446454055274 L 796.4000000000001 1732" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="744" y="1650" font-size="10.8" fill="#6F6759" font-style="italic" transform="rotate(-90 744 1650)" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">to validation</text>
+<path d="M 720 1646 L 780 1646" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="750" y="1640" font-size="10.8" fill="#6F6759" font-style="italic" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">evidence gaps</text>
+<path d="M 1000 1622 L 1030 1622 Q 1038 1622 1038 1614 L 1038 1506 Q 1038 1498 1030 1498 L 950 1498" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="956" y="1492" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="start" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">revise · max 1</text>
+<path d="M 950 1758.4 L 1050.00005486912 1758.0296294264106 Q 1058 1758 1058 1750 L 1058 1458 Q 1058 1450 1050.000044444074 1449.9733334814803 L 950 1449.64" fill="none" stroke="#8A6A2A" stroke-width="1.5" stroke-dasharray="6 5" marker-end="url(#arrowDash)" stroke-linejoin="round"/>
+<text x="956" y="1444" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="start" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">schema repair · max 1</text>
+<path d="M 710 1852 L 710 1892" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path d="M 614 2002 L 617.7012169154692 2014.3373897182307 Q 620 2022 612 2022 L 593 2022 Q 585 2022 585 2030 L 585 2042" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path d="M 801.2 2002 L 800.4791383258236 2014.0143612362738 Q 800 2022 808 2022 L 842 2022 Q 850 2022 850 2030 L 850 2042" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path d="M 585 2130 L 585 2144 Q 585 2152 593 2152 L 652 2152 Q 660 2152 660.613571991078 2159.9764358840125 L 662 2178" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path d="M 850 2130 L 850 2144 Q 850 2152 842 2152 L 768 2152 Q 760 2152 759.386428008922 2159.9764358840125 L 758 2178" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path d="M 225 540 L 225 716" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="237" y="634" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="start" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">positions</text>
+<path d="M 225 848 L 225 1004" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="237" y="932" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="start" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">threshold events</text>
+<path d="M 390 1060 L 470 1060.16" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="430" y="1050" font-size="10.8" fill="#6F6759" font-style="italic" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">investigate?</text>
+<path d="M 390 816.32 L 436.0001404626929 816.0474065750359 Q 444 816 444 824 L 444 1742 Q 444 1750 452 1750 L 470 1750" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path d="M 390 832.16 L 454.00001975301325 832.0177777338822 Q 462 832 462 840 L 462 1932 Q 462 1936 466 1936 L 470 1936" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="458" y="1926" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="end" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">exit intents · risk priority</text>
+<path d="M 950 2224.8 L 1444.0000101585495 2224.012748987795 Q 1452 2224 1452 2216 L 1452 802.0033324079214 Q 1452 796 1446 796.2 L 1440 796.4" fill="none" stroke="#8A6A2A" stroke-width="1.5" stroke-dasharray="6 5" marker-end="url(#arrowDash)" stroke-linejoin="round"/>
+<text x="1460" y="1500" font-size="10.8" fill="#6F6759" font-style="italic" transform="rotate(-90 1460 1500)" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">reconciled outcomes</text>
+<path d="M 950 2204 L 1464 2204 Q 1472 2204 1472 2196 L 1472 1668 Q 1472 1660 1464.0006249267674 1659.9000078115846 L 1440 1659.6" fill="none" stroke="#8A6A2A" stroke-width="1.5" stroke-dasharray="6 5" marker-end="url(#arrowDash)" stroke-linejoin="round"/>
+<text x="1480" y="1960" font-size="10.8" fill="#6F6759" font-style="italic" transform="rotate(-90 1480 1960)" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">execution status</text>
+<path d="M 1270 836 L 1270 1148" fill="none" stroke="#8A6A2A" stroke-width="1.5" stroke-dasharray="6 5" marker-end="url(#arrowDash)" stroke-linejoin="round"/>
+<text x="1282" y="990" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="start" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">outcome per thesis</text>
+<path d="M 1100 1201.76 L 997.9999809587457 1201.98254549609 Q 990 1202 990 1194 L 990 1088 Q 990 1080 982.000015999952 1079.9840000319998 L 950 1079.92" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="1024" y="1194" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="start" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">reviews due</text>
+<path d="M 1270 716 L 1270 688" fill="none" stroke="#8A6A2A" stroke-width="1.5" stroke-dasharray="6 5" marker-end="url(#arrowDash)" stroke-linejoin="round"/>
+<text x="1282" y="706" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="start" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">audit</text>
+<path d="M 390 792.56 L 404.0025904767619 792.2035704242279 Q 412 792 412 800 L 412 1566 Q 412 1574 420 1574 L 1262 1574 Q 1270 1574 1270 1582 L 1270 1598" fill="none" stroke="#8A6A2A" stroke-width="1.5" stroke-dasharray="6 5" marker-end="url(#arrowDash)" stroke-linejoin="round"/>
+<text x="1180" y="1566" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="end" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">risk alerts</text>
+<path d="M 1100 1648.4 L 1071.9995062185596 1648.0888834024286 Q 1064 1648 1064 1656 L 1064 1768 Q 1064 1776 1056.0000492454672 1776.0280700026474 L 950 1776.4" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="1042" y="1766" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="end" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">pause / kill</text>
+<path d="M 1100 1679.76 L 1083.9996000299975 1679.9200039997 Q 1076 1680 1076 1688 L 1076 1914 Q 1076 1922 1068.0000226756406 1921.980952434942 L 950 1921.7" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="1042" y="1912" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="end" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">flatten</text>
+<path d="M 470 2250.8 L 37.999986776892285 2250.0145454305034 Q 30 2250 30 2242 L 30 496 Q 30 488 38 488 L 60 488" fill="none" stroke="#8A6A2A" stroke-width="1.5" stroke-dasharray="6 5" marker-end="url(#arrowDash)" stroke-linejoin="round"/>
+<text x="452" y="2302" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="end" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">fills → portfolio refresh</text>
+<path d="M 1100 1232 L 950 1204.16" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="1024" y="1214" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="middle" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">prior theses</text>
+<rect x="390" y="168" width="640" height="92" rx="9" fill="#E8E3D7" stroke="#A99E8A" stroke-width="1.3"/>
+<text x="406" y="207" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Macro feeds, news &amp; broker facts</text>
+<text x="406" y="230" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">Moomoo quotes + 15-min bars · RSS + Alpaca news · SEC filings &amp; earnings</text>
+<text x="406" y="246.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">Broker account: positions, cash, equity, fresh quotes</text>
+<rect x="951.2" y="178" width="64.8" height="17" rx="3" fill="rgba(25,23,18,0.06)"/>
+<text x="959.2" y="190.2" font-size="8.8" letter-spacing="1.1" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">EXTERNAL</text>
+<rect x="470" y="300" width="480" height="96" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="486" y="339" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Ingestion &amp; universe gates</text>
+<text x="486" y="362" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">feed connectors + bar recorder, provenance stamped</text>
+<text x="486" y="378.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">eligibility · baskets · discovery · competition guardrails</text>
+<rect x="470" y="436" width="480" height="100" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="486" y="475" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Laya — admission gate &amp; retrieval index</text>
+<text x="486" y="498" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">dedupe · relevance &amp; quality · ticker binding</text>
+<text x="486" y="514.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">admits items; emits classification hints + coverage warnings</text>
+<text x="486" y="530.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">deterministic stage 1 — not an LLM</text>
+<rect x="470" y="576" width="480" height="100" rx="9" fill="#213E70" stroke="#162F58" stroke-width="1.3"/>
+<rect x="470" y="576" width="4.5" height="100" rx="2" fill="#B99646"/>
+<text x="488" y="615" font-size="15.6" font-weight="600" fill="#F4F1E8" font-family="Segoe UI, Inter, system-ui, sans-serif">interpretation-worker</text>
+<text x="488" y="638" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">one admitted article / filing chunk</text>
+<text x="488" y="654.2" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">returns a cited interpretation — or abstains</text>
+<rect x="865.1" y="586" width="70.9" height="17" rx="3" fill="rgba(245,241,232,0.16)"/>
+<text x="873.1" y="598.2" font-size="8.8" letter-spacing="1.1" fill="#E9D7A6" font-family="Segoe UI, Inter, system-ui, sans-serif">QCA AGENT</text>
+<rect x="1100" y="576" width="340" height="112" rx="9" fill="#F3E7C9" stroke="#C6A45C" stroke-width="1.3"/>
+<text x="1116" y="615" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Evidence store &amp; decision log</text>
+<text x="1116" y="638" font-size="12.2" fill="#6E5A2E" font-family="Segoe UI, Inter, system-ui, sans-serif">append-only SQLite WAL: evidence, citations</text>
+<text x="1116" y="654.2" font-size="12.2" fill="#6E5A2E" font-family="Segoe UI, Inter, system-ui, sans-serif">every proposal, transition, usage, order</text>
+<text x="1116" y="670.4" font-size="12.2" fill="#6E5A2E" font-family="Segoe UI, Inter, system-ui, sans-serif">auditable and replayable</text>
+<rect x="1373.4" y="586" width="52.599999999999994" height="17" rx="3" fill="rgba(25,23,18,0.06)"/>
+<text x="1381.4" y="598.2" font-size="8.8" letter-spacing="1.1" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">LEDGER</text>
+<rect x="470" y="716" width="480" height="104" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="486" y="755" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Deterministic features &amp; score</text>
+<text x="486" y="778" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">returns · vol · ATR · market conformity · momentum · trend</text>
+<text x="486" y="794.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">composite → smoothing → percentile → rank</text>
+<text x="486" y="810.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">news never scores — it only gates entries</text>
+<rect x="470" y="860" width="480" height="104" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="486" y="899" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Rank bands &amp; entry gate</text>
+<text x="486" y="922" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">top-N only · band streak · same-session dedupe · cooldown</text>
+<text x="486" y="938.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">basket &amp; correlation caps · stale-snapshot block</text>
+<text x="486" y="954.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">deterministic sizing anchor (ATR stop distance)</text>
+<rect x="470" y="1004" width="480" height="104" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="486" y="1043" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Trigger engine &amp; serialized queue</text>
+<text x="486" y="1066" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">bar-close entries · clustering · fast/slow lanes · gaps</text>
+<text x="486" y="1082.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">safety events (halt / gap / breach / kill) get budget reserve</text>
+<text x="486" y="1098.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">scheduled + horizon reviews</text>
+<rect x="470" y="1148" width="480" height="104" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="486" y="1187" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Context assembly &amp; cost governors</text>
+<text x="486" y="1210" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">evidence + interpretations + features + portfolio facts</text>
+<text x="486" y="1226.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">prior thesis + risk level + pinned config hash</text>
+<text x="486" y="1242.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">per-cycle token budget · research cooldown</text>
+<rect x="400" y="1292" width="180" height="100" rx="9" fill="#213E70" stroke="#162F58" stroke-width="1.3"/>
+<rect x="400" y="1292" width="4.5" height="100" rx="2" fill="#B99646"/>
+<text x="418" y="1331" font-size="13.6" font-weight="600" fill="#F4F1E8" font-family="Segoe UI, Inter, system-ui, sans-serif">news-macro-analyst</text>
+<text x="418" y="1354" font-size="10.7" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">news · filings · earnings</text>
+<text x="418" y="1370.2" font-size="10.7" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">macro · cited · no trades</text>
+<rect x="531.7" y="1302" width="34.3" height="17" rx="3" fill="rgba(245,241,232,0.16)"/>
+<text x="539.7" y="1314.2" font-size="8.8" letter-spacing="1.1" fill="#E9D7A6" font-family="Segoe UI, Inter, system-ui, sans-serif">QCA</text>
+<rect x="620" y="1292" width="180" height="100" rx="9" fill="#213E70" stroke="#162F58" stroke-width="1.3"/>
+<rect x="620" y="1292" width="4.5" height="100" rx="2" fill="#B99646"/>
+<text x="638" y="1331" font-size="13.6" font-weight="600" fill="#F4F1E8" font-family="Segoe UI, Inter, system-ui, sans-serif">fundamental-analyst</text>
+<text x="638" y="1354" font-size="10.7" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">filings · guidance</text>
+<text x="638" y="1370.2" font-size="10.7" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">valuation · cited · no trades</text>
+<rect x="751.7" y="1302" width="34.3" height="17" rx="3" fill="rgba(245,241,232,0.16)"/>
+<text x="759.7" y="1314.2" font-size="8.8" letter-spacing="1.1" fill="#E9D7A6" font-family="Segoe UI, Inter, system-ui, sans-serif">QCA</text>
+<rect x="840" y="1292" width="180" height="100" rx="9" fill="#213E70" stroke="#162F58" stroke-width="1.3" stroke-dasharray="5 4"/>
+<rect x="840" y="1292" width="4.5" height="100" rx="2" fill="#B99646"/>
+<text x="858" y="1331" font-size="13.6" font-weight="600" fill="#F4F1E8" font-family="Segoe UI, Inter, system-ui, sans-serif">technical-view</text>
+<text x="858" y="1354" font-size="10.7" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">reads feature sets</text>
+<text x="858" y="1370.2" font-size="10.7" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">advisory · off by default</text>
+<rect x="971.7" y="1302" width="34.3" height="17" rx="3" fill="rgba(245,241,232,0.16)"/>
+<text x="979.7" y="1314.2" font-size="8.8" letter-spacing="1.1" fill="#E9D7A6" font-family="Segoe UI, Inter, system-ui, sans-serif">OFF</text>
+<rect x="470" y="1436" width="480" height="124" rx="9" fill="#213E70" stroke="#162F58" stroke-width="1.3"/>
+<rect x="470" y="1436" width="4.5" height="124" rx="2" fill="#B99646"/>
+<text x="488" y="1475" font-size="15.6" font-weight="600" fill="#F4F1E8" font-family="Segoe UI, Inter, system-ui, sans-serif">research-decision</text>
+<text x="488" y="1498" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">synthesizes analyst outputs + evidence</text>
+<text x="488" y="1514.2" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">thesis · horizon · invalidation · target weight</text>
+<text x="488" y="1530.4" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">buy / sell / hold / no-action — proposes only</text>
+<text x="488" y="1546.6" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">never sizes and never places orders</text>
+<rect x="865.1" y="1446" width="70.9" height="17" rx="3" fill="rgba(245,241,232,0.16)"/>
+<text x="873.1" y="1458.2" font-size="8.8" letter-spacing="1.1" fill="#E9D7A6" font-family="Segoe UI, Inter, system-ui, sans-serif">QCA AGENT</text>
+<rect x="470" y="1598" width="250" height="96" rx="9" fill="#213E70" stroke="#162F58" stroke-width="1.3"/>
+<rect x="470" y="1598" width="4.5" height="96" rx="2" fill="#B99646"/>
+<text x="488" y="1637" font-size="15.6" font-weight="600" fill="#F4F1E8" font-family="Segoe UI, Inter, system-ui, sans-serif">critic</text>
+<text x="488" y="1660" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">one adversarial pass</text>
+<text x="488" y="1676.2" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">failure modes &amp; evidence gaps</text>
+<text x="488" y="1692.4" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">below threshold → no revision</text>
+<rect x="635.1" y="1608" width="70.9" height="17" rx="3" fill="rgba(245,241,232,0.16)"/>
+<text x="643.1" y="1620.2" font-size="8.8" letter-spacing="1.1" fill="#E9D7A6" font-family="Segoe UI, Inter, system-ui, sans-serif">QCA AGENT</text>
+<rect x="780" y="1598" width="220" height="96" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="796" y="1637" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Targeted retrieval</text>
+<text x="796" y="1660" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">≤ 5 critic queries</text>
+<text x="796" y="1676.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">fills evidence gaps</text>
+<text x="796" y="1692.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">for the revision</text>
+<rect x="470" y="1732" width="480" height="120" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="486" y="1771" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Validation &amp; financial controls</text>
+<text x="486" y="1794" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">schema · citations · ticker consistency · idempotency</text>
+<text x="486" y="1810.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">entry anchor &gt; agent weight · caps &amp; rank rechecked</text>
+<text x="486" y="1826.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">pause / kill · daily-loss stop · drawdown kill</text>
+<text x="486" y="1842.6" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">one schema repair allowed</text>
+<rect x="470" y="1892" width="480" height="110" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="486" y="1931" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Order planning &amp; execution</text>
+<text x="486" y="1954" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">write-ahead intent ledger · TTL revalidation</text>
+<text x="486" y="1970.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">order lifecycle + startup recovery</text>
+<text x="486" y="1986.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">risk exits never blocked by an entries pause</text>
+<rect x="470" y="2042" width="230" height="88" rx="9" fill="#E8E3D7" stroke="#A99E8A" stroke-width="1.3"/>
+<text x="486" y="2081" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Paper execution</text>
+<text x="486" y="2104" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">contest book</text>
+<text x="486" y="2120.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">Moomoo paper</text>
+<rect x="639.5" y="2052" width="46.5" height="17" rx="3" fill="rgba(25,23,18,0.06)"/>
+<text x="647.5" y="2064.2" font-size="8.8" letter-spacing="1.1" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">PAPER</text>
+<rect x="730" y="2042" width="240" height="88" rx="9" fill="#E8E3D7" stroke="#A99E8A" stroke-width="1.3"/>
+<text x="746" y="2081" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Live integration</text>
+<text x="746" y="2104" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">authorized opt-in</text>
+<text x="746" y="2120.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">same gates apply</text>
+<rect x="909.5" y="2052" width="46.5" height="17" rx="3" fill="rgba(25,23,18,0.06)"/>
+<text x="917.5" y="2064.2" font-size="8.8" letter-spacing="1.1" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">GATED</text>
+<rect x="470" y="2178" width="480" height="104" rx="9" fill="#1C1A15" stroke="#1C1A15" stroke-width="1.3"/>
+<text x="486" y="2217" font-size="15.6" font-weight="600" fill="#F6F2EA" font-family="Segoe UI, Inter, system-ui, sans-serif">ORDER SUBMITTED → fills reconciled</text>
+<text x="486" y="2240" font-size="12.2" fill="#D8CFB9" font-family="Segoe UI, Inter, system-ui, sans-serif">order transitions · fills · fees · positions</text>
+<text x="486" y="2256.2" font-size="12.2" fill="#D8CFB9" font-family="Segoe UI, Inter, system-ui, sans-serif">outcomes recorded; portfolio snapshot refreshed</text>
+<rect x="883.4" y="2188" width="52.599999999999994" height="17" rx="3" fill="rgba(233,215,166,0.18)"/>
+<text x="891.4" y="2200.2" font-size="8.8" letter-spacing="1.1" fill="#E9D7A6" font-family="Segoe UI, Inter, system-ui, sans-serif">BROKER</text>
+<rect x="471" y="2179" width="478" height="3.5" rx="2" fill="#B99646"/>
+<rect x="60" y="436" width="330" height="104" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="76" y="475" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Portfolio state</text>
+<text x="76" y="498" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">single owner of broker facts</text>
+<text x="76" y="514.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">refreshed every tick · staleness guard</text>
+<text x="76" y="530.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">cash · equity · positions · fresh quotes</text>
+<rect x="60" y="716" width="330" height="132" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="76" y="755" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Risk engine &amp; exit logic</text>
+<text x="76" y="778" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">observations + decay · trend validation</text>
+<text x="76" y="794.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">daily-loss stop · drawdown kill</text>
+<text x="76" y="810.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">caps · correlation · armed ATR stops</text>
+<text x="76" y="826.6" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">exits queued with priority=risk</text>
+<rect x="60" y="1004" width="330" height="112" rx="9" fill="#213E70" stroke="#162F58" stroke-width="1.3"/>
+<rect x="60" y="1004" width="4.5" height="112" rx="2" fill="#B99646"/>
+<text x="78" y="1043" font-size="15.6" font-weight="600" fill="#F4F1E8" font-family="Segoe UI, Inter, system-ui, sans-serif">portfolio-manager</text>
+<text x="78" y="1066" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">assess_threshold on drawdown / P&amp;L bands</text>
+<text x="78" y="1082.2" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">risk_action notice after auto exits</text>
+<text x="78" y="1098.4" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">decides whether a threshold needs research</text>
+<text x="78" y="1114.6" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">read-only — never orders, never reverses</text>
+<rect x="305.1" y="1014" width="70.9" height="17" rx="3" fill="rgba(245,241,232,0.16)"/>
+<text x="313.1" y="1026.2" font-size="8.8" letter-spacing="1.1" fill="#E9D7A6" font-family="Segoe UI, Inter, system-ui, sans-serif">QCA AGENT</text>
+<rect x="1100" y="716" width="340" height="120" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="1116" y="755" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Measurement &amp; learning review</text>
+<text x="1116" y="778" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">control arm · attribution · exposure</text>
+<text x="1116" y="794.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">outcome classification per thesis</text>
+<text x="1116" y="810.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">replay + audit harness</text>
+<rect x="1100" y="1148" width="340" height="112" rx="9" fill="#F3E7C9" stroke="#C6A45C" stroke-width="1.3"/>
+<text x="1116" y="1187" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Prior theses, playbooks &amp; observations</text>
+<text x="1116" y="1210" font-size="12.2" fill="#6E5A2E" font-family="Segoe UI, Inter, system-ui, sans-serif">thesis log: horizon · invalidation · outcome</text>
+<text x="1116" y="1226.2" font-size="12.2" fill="#6E5A2E" font-family="Segoe UI, Inter, system-ui, sans-serif">review schedule and learned playbooks</text>
+<rect x="1373.4" y="1158" width="52.599999999999994" height="17" rx="3" fill="rgba(25,23,18,0.06)"/>
+<text x="1381.4" y="1170.2" font-size="8.8" letter-spacing="1.1" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">LEDGER</text>
+<rect x="1100" y="1598" width="340" height="112" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="1116" y="1637" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Monitoring &amp; operator visibility</text>
+<text x="1116" y="1660" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">Telegram digest + alerts · liveness</text>
+<text x="1116" y="1676.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">operator pause / kill / flatten</text>
+<text x="1116" y="1692.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">audit view of every decision</text>
+<line x1="60" y1="2322" x2="1460" y2="2322" stroke="#C4BAA8" stroke-width="1"/>
+<text x="760" y="2348" text-anchor="middle" font-size="12.5" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">Agents receive application-built context and return schema-checked, cited output. Gates, budgets, sizing, stops and orders never leave deterministic code.</text>
+<text x="1460" y="2348" text-anchor="end" font-size="11" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">docs/pipeline-flow.svg</text>
+</svg>
