@@ -16,18 +16,25 @@ from typing import Any
 
 import yaml
 
-from .config import ConfigError, _load_yaml, config_hash
+from .config import ConfigError, _load_yaml, config_hash, default_root
 
 log = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BASKETS_PATH = REPO_ROOT / "config" / "baskets.yaml"
+_BUNDLED_BASKETS = Path(__file__).resolve().parent / "_defaults" / "baskets.yaml"
 
 
 def resolve_baskets_path(config) -> Path:
     raw = config.get("leaderboard.baskets_file", "config/baskets.yaml")
     path = Path(raw)
-    return path if path.is_absolute() else REPO_ROOT / path
+    if path.is_absolute():
+        return path
+    candidate = default_root() / path
+    if candidate.exists() or raw != "config/baskets.yaml":
+        return candidate
+    # installed wheel without a checkout: fall back to the bundled default copy
+    return _BUNDLED_BASKETS if _BUNDLED_BASKETS.exists() else candidate
 
 
 def _validate(values: dict[str, Any], path: Path) -> None:

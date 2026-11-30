@@ -12,6 +12,35 @@ US stocks/ETFs only (no sub-$1 stocks, no companies below $500m). These ceilings
 are enforced in code on every entry and never block an exit — see
 [docs/competition-rules.md](docs/competition-rules.md).
 
+## Run it (reviewers)
+
+```bash
+uv sync                 # Python 3.12 + deps, installs this package
+uv run pytest           # full suite
+uv run moomoo-bot-demo  # offline end-to-end demo — no account, key or network
+```
+
+`moomoo-bot-demo` drives the production entry pipeline (eligibility → scoring →
+ranking → entry confirmation → deterministic sizing → every competition cap →
+validation → pessimistic fills) over a deterministic synthetic 3-session path
+with a scripted agent, then prints the decisions, orders, fills and P&L against a
+buy-and-hold control. It proves the package runs end to end; it is not a backtest
+(one synthetic path, scripted agent — mechanics, not model judgment).
+
+The same demo works from a built wheel: `uv build` then
+`pip install dist/*.whl`; an installed package reads its bundled default config
+and falls back to the working directory for state.
+
+Live paper mode needs the real connectors — the moomoo MCP server (OAuth consent
+in Qoder), `qoder_cloud.api_key` in `config/secrets.yaml`, and a pinned paper
+account id in `config/config.yaml`:
+
+```bash
+uv run moomoo-bot --once        # start, one tick, print the report
+uv run moomoo-bot               # supervised loop (runtime.tick_seconds)
+uv run python -m moomoo_bot     # identical entry point
+```
+
 ## Status — Phase 1 (S1, S2, S3)
 
 | Story | Deliverable | State |
@@ -55,10 +84,11 @@ sessions (see below).
 | Operator runbook (`docs/runbook.md`): start/stop, connector re-auth, resume after kill, digest location, soak procedure; gate-fallback audit; `scripts/audit_trace.py` read-only traceability audit | Done, tested |
 | Unattended paper soak through a full session | **Pending** — needs `config/secrets.yaml` + passed S1 gates; procedure in the runbook |
 
-Paper account reachability re-verified 2026-11-18 via the moomoo MCP connector
-on the current login: 5827152 = "US Margin Account [Paper Trading]" (test book),
-$1,000,000 cash, no positions; 5829978 = the challenge account. The runtime is
-pinned to 5827152 while testing; restore 5829978 before the contest.
+Paper account reachability re-verified 2026-11-18 via the moomoo MCP connector:
+5827152 = "US Margin Account [Paper Trading]" (generic test book) and 5829978 =
+the challenge book. The challenge book was retired when the contest closed on
+2026-11-29; the runtime fails closed on an unknown or unset `paper_acc_id`, so
+pin your own paper account before running live mode.
 
 ## Setup
 
@@ -137,7 +167,10 @@ scripts/probe_gates.py    §17.2 verification gates
 scripts/leaderboard.py    read-only leaderboard table/summary/JSON (cannot trade)
 scripts/audit_trace.py    read-only order→decision→evidence trace audit (S17 soak)
 scripts/calibrate.py      logged replay comparisons of the spec's unvalidated knobs
+qoder-agents/             QCA role skills, agent-output contracts, config templates
+replay/                   standalone offline/paper test harness (dev tooling, deletable)
 docs/competition-rules.md challenge rules, where each is enforced, interpretations
+docs/submission/          contest submission deck
 tests/                    broker wrapper, DST week, half-day, holiday, overnight gap,
                           store invariants, competition guardrails, the probe,
                           scoring/ranking/correlation/sizing, runtime + replay
@@ -146,12 +179,12 @@ tests/                    broker wrapper, DST week, half-day, holiday, overnight
 ## Running the paper bot
 
 ```bash
-uv run python -m moomoo_bot.runtime --once        # start, one tick, print the report
-uv run python -m moomoo_bot.runtime               # supervised loop (runtime.tick_seconds)
+uv run moomoo-bot --once                          # start, one tick, print the report
+uv run moomoo-bot                                 # supervised loop (runtime.tick_seconds)
 uv run python scripts/leaderboard.py --summary    # read-only rank check
 ```
 
-The loop refuses to start without `broker.paper_acc_id` (currently 5827152), holds a
+The loop refuses to start without `broker.paper_acc_id` (pin your own paper book), holds a
 single-instance lock on the store, and reconciles the intent ledger before it
 may submit anything. One tick, in order: operator commands → portfolio refresh →
 feed poll → triggers → bar close (sweep, correlation, ranking, entry pipeline) →

@@ -20,8 +20,31 @@ import yaml
 
 log = logging.getLogger(__name__)
 
-DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config" / "config.yaml"
-DEFAULT_SECRETS_PATH = Path(__file__).resolve().parents[2] / "config" / "secrets.yaml"
+_SOURCE_ROOT = Path(__file__).resolve().parents[2]
+_BUNDLED_DIR = Path(__file__).resolve().parent / "_defaults"
+
+
+def default_root() -> Path:
+    """Root for relative store/digest paths: the checkout when running from
+    source, the working directory when running from an installed wheel (which
+    must never write into site-packages)."""
+    return _SOURCE_ROOT if (_SOURCE_ROOT / "config" / "config.yaml").is_file() else Path.cwd()
+
+
+def _default_config_path() -> Path:
+    checkout = _SOURCE_ROOT / "config" / "config.yaml"
+    if checkout.is_file():
+        return checkout
+    bundled = _BUNDLED_DIR / "config.yaml"
+    return bundled if bundled.is_file() else Path.cwd() / "config" / "config.yaml"
+
+
+DEFAULT_CONFIG_PATH = _default_config_path()
+DEFAULT_SECRETS_PATH = (
+    Path.cwd() / "config" / "secrets.yaml"
+    if DEFAULT_CONFIG_PATH.parent == _BUNDLED_DIR
+    else DEFAULT_CONFIG_PATH.parent / "secrets.yaml"
+)
 
 
 class ConfigError(Exception):

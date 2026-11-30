@@ -456,7 +456,7 @@ measurement:
   min_trading_days: 60
   control_spy_arm: true
   digest_weekday: 5                   # Friday (ISO weekday: Mon=1 .. Sun=7)
-  digest_dir: data/digests            # weekly digest repo files (relative to repo root)
+  digest_dir: data/digests            # weekly digest files (relative to the project root)
   fee_model: configured               # gate 4 unverified: explicit zero-fee assumption, results gross
   fee_per_trade: 0.0
 

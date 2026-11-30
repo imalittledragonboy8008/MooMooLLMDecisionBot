@@ -47,6 +47,7 @@ from .config import (
     ConfigManager,
     ConfigSnapshot,
     Secrets,
+    default_root,
 )
 from .correlation import CorrelationEngine, cluster_factors
 from .discovery import REWRITABLE, select_leveraged, write_baskets
@@ -107,7 +108,7 @@ def resolve_store_path(config_path: str | Path, store_path: str | Path | None = 
     if store_path:
         return Path(store_path)
     cfg = ConfigManager(config_path).current()
-    return REPO_ROOT / cfg.get("store.path", "data/evidence.sqlite3")
+    return default_root() / cfg.get("store.path", "data/evidence.sqlite3")
 
 
 class LiveConfig:
@@ -569,7 +570,7 @@ class Runtime:
         text = render_digest(digest)
         directory = Path(cfg.get("measurement.digest_dir", "data/digests"))
         if not directory.is_absolute():
-            directory = REPO_ROOT / directory
+            directory = default_root() / directory
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / f"digest-{day_iso}.txt"
         path.write_text(text, encoding="utf-8")

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from datetime import date, datetime, timedelta
@@ -511,4 +512,55 @@ def recorded_bars(store: EvidenceStore, tickers: Iterable[str], *,
                 for rec in store.query(type="bar", subject=ticker, until=now, limit=limit)]
         out[ticker] = sorted((b for b in bars if b.completed and b.end <= now),
                              key=lambda b: b.end)
+    return out
+
+
+def synthetic_bars(days: int = 3) -> dict[str, list[Bar]]:
+    """A deterministic demo path: a shared return component plus per-name
+    idiosyncratic noise, so correlation varies instead of being 1 everywhere.
+
+    TSLA loads 1.3 shared + 1.5 idio (rho ~0.65 vs the semis) and sits in a
+    different sector, so the sector fallback cannot mask the cluster-threshold
+    knob: at 0.60 it joins the cluster, at 0.70/0.80 it does not. Its momentum
+    still ranks it second, so the difference reaches sizing instead of being
+    filtered out by the percentile floor. Two thin sessions keep the names
+    ineligible until a cluster can actually form.
+    SYNTHETIC: it exercises the machinery, it is not evidence about real edge."""
+    calendar = MarketCalendar()
+    # ticker -> (start price, shared load, idio load, idio seed)
+    names = {"NVDA": (100.0, 2.0, 0.0, 0), "TSLA": (240.0, 1.3, 1.5, 1),
+             "AMD": (120.0, 1.0, 0.0, 0), "GOOGL": (170.0, 0.0, 0.9, 2),
+             "META": (500.0, 0.0, 0.7, 3)}
+    day = to_et(now_utc()).date()
+    sessions = []
+    while len(sessions) < days:
+        if calendar.is_trading_day(day):
+            sessions.append(calendar.local_session(day))
+        day += timedelta(days=1)
+    out: dict[str, list[Bar]] = {t: [] for t in names}
+    for i, info in enumerate(sessions):
+        stamp = info.open_dt().date().isoformat()
+        shared_rng = random.Random(f"calibrate:{stamp}")
+        shared = [shared_rng.uniform(-0.004, 0.008) for _ in range(40)]
+        idio = {}
+        for seed in (1, 2, 3):
+            rng = random.Random(f"calibrate:{stamp}:{seed}")
+            idio[seed] = [rng.uniform(-0.004, 0.008) for _ in range(40)]
+        volume = 2_000_000.0 if i == len(sessions) - 1 else 1_000.0
+        for ticker, (start, load, idio_load, seed) in names.items():
+            price = out[ticker][-1].close if out[ticker] else start
+            end = info.open_dt() + timedelta(minutes=15)
+            for k in range(40):
+                if end > info.close_dt():
+                    break
+                r = load * shared[k] + (idio_load * idio[seed][k] if idio_load else 0.0)
+                open_ = price
+                price = round(price * (1.0 + r), 4)
+                out[ticker].append(Bar(
+                    ticker=ticker, start=end - timedelta(minutes=15), end=end,
+                    open=open_, high=round(max(open_, price) * 1.001, 4),
+                    low=round(min(open_, price) * 0.999, 4), close=price,
+                    volume=volume, turnover=volume * price, completed=True,
+                    period_minutes=15))
+                end += timedelta(minutes=15)
     return out
