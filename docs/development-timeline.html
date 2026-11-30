@@ -1,0 +1,601 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How the paper-trading bot was built — development timeline</title>
+<meta name="description" content="A twelve-day timeline of the architectural changes that took the Qoder trading bot from an empty repository to a live paper-trading run, drawn from 76 commits and the contest evidence store.">
+<meta name="theme-color" content="#F5F1E8">
+<style>
+:root{
+  --paper:#F5F1E8;
+  --panel:#FDFBF6;
+  --ink:#191712;
+  --body:#3B372E;
+  --muted:#6F6759;
+  --hair:#CFC6B5;
+  --hair-soft:#DDD5C4;
+  --gold:#8A6A2A;
+  --gold-ink:#6E5320;
+  --gold-tint:#F6EEDB;
+  --indigo:#213E70;
+  --mono:"Cascadia Mono","Consolas","SF Mono",Menlo,monospace;
+  --serif:"Iowan Old Style",Georgia,"Times New Roman",serif;
+  --sans:"Segoe UI",Inter,system-ui,sans-serif;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--sans);font-size:16px;line-height:1.6;-webkit-font-smoothing:antialiased}
+::selection{background:#E7D9AF;color:var(--ink)}
+:focus-visible{outline:2px solid var(--gold);outline-offset:2px;border-radius:2px}
+*{scrollbar-width:thin;scrollbar-color:#B9AF9C var(--paper)}
+.wrap{max-width:1180px;margin:0 auto;padding:0 32px}
+.skip{position:absolute;left:-9999px;top:0;z-index:60;background:var(--ink);color:var(--paper);padding:10px 16px;border-radius:0 0 4px 0;font-size:14px}
+.skip:focus{left:0}
+
+/* top bar */
+.bar{position:sticky;top:0;z-index:30;display:flex;align-items:center;gap:18px;padding:9px 28px;background:rgba(245,241,232,.93);backdrop-filter:blur(6px);border-bottom:1px solid var(--hair)}
+.brand{font-family:var(--serif);font-size:15.5px;letter-spacing:.02em;white-space:nowrap}
+.brand a{color:var(--ink);text-decoration:none}
+.brand a:hover{color:var(--gold-ink)}
+.nav{margin-left:auto;display:flex;flex-wrap:wrap;gap:2px}
+.nav a{flex:none;font-family:var(--mono);font-size:11px;letter-spacing:.02em;color:var(--muted);text-decoration:none;padding:6px 9px;border:1px solid transparent;border-radius:3px;white-space:nowrap;transition:color .15s ease,background .15s ease,border-color .15s ease}
+.nav a b{font-weight:600;color:var(--muted)}
+.nav a:hover{color:var(--ink);background:#EFE9DC}
+.nav a[aria-current]{color:var(--gold-ink);background:var(--panel);border-color:var(--hair)}
+.nav a[aria-current] b{color:var(--gold-ink)}
+
+/* hero */
+.hero{padding:88px 0 66px;border-bottom:1px solid var(--hair)}
+.hero-grid{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(300px,.85fr);gap:64px;align-items:end}
+h1{font-family:var(--serif);font-weight:600;font-size:clamp(38px,4.6vw,58px);line-height:1.05;letter-spacing:-.02em;margin:0 0 22px;max-width:16ch;text-wrap:balance}
+.lede{font-size:18.5px;line-height:1.65;color:var(--body);max-width:62ch;margin:0}
+.scope{margin:26px 0 0;font-family:var(--mono);font-size:12px;color:var(--muted);letter-spacing:.02em}
+.scope span{color:var(--gold-ink)}
+.ledger{border:1px solid var(--hair);border-radius:4px;background:var(--panel);padding:20px 22px 14px;box-shadow:0 24px 48px -40px rgba(25,23,18,.35)}
+.ledger h2{font-family:var(--serif);font-weight:600;font-size:15px;letter-spacing:.02em;margin:0 0 12px;color:var(--ink)}
+.ledger dl{margin:0}
+.ledger .row{display:flex;justify-content:space-between;align-items:baseline;gap:14px;padding:8px 0;border-top:1px solid var(--hair-soft)}
+.ledger dt{font-size:12.5px;color:var(--muted)}
+.ledger dd{margin:0;font-family:var(--mono);font-size:12.5px;color:var(--ink);font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}
+.ledger dd em{font-style:normal;color:var(--muted);font-size:12px;margin-left:6px}
+.ledger .row.last dd{color:var(--gold-ink);font-weight:600}
+
+/* timeline */
+.timeline{padding:6px 0 10px}
+.phase{padding:76px 0 26px;border-bottom:1px solid var(--hair);scroll-margin-top:64px}
+.phase:last-of-type{border-bottom:0}
+.phase-grid{display:grid;grid-template-columns:196px minmax(0,1fr);gap:52px}
+.rail{position:sticky;top:88px;align-self:start;display:flex;flex-direction:column;gap:4px;padding-top:2px}
+.p-no{font-family:var(--mono);font-size:11.5px;letter-spacing:.14em;color:var(--gold-ink)}
+.p-date{font-family:var(--serif);font-style:italic;font-size:15.5px;color:var(--muted);margin-top:2px}
+.p-name{font-family:var(--serif);font-size:21px;line-height:1.25;margin:8px 0 0;color:var(--ink)}
+.p-body{position:relative;padding-left:38px;min-width:0}
+.p-body::before{content:"";position:absolute;left:0;top:6px;bottom:10px;border-left:1px solid var(--hair)}
+.p-body::after{content:"";position:absolute;left:-4.5px;top:5px;width:9px;height:9px;background:var(--paper);border:1.5px solid var(--gold);transform:rotate(45deg)}
+.p-title{font-family:var(--serif);font-weight:600;font-size:clamp(26px,2.8vw,34px);line-height:1.18;letter-spacing:-.015em;margin:0 0 16px;max-width:26ch;text-wrap:balance}
+.p-lede{font-size:15.5px;line-height:1.66;color:var(--body);max-width:70ch;margin:0 0 32px}
+.miles{list-style:none;margin:0;padding:0;border-top:1px solid var(--hair)}
+.mile{display:grid;grid-template-columns:104px minmax(0,1fr);gap:22px;padding:18px 14px 18px 12px;margin-left:-12px;border-bottom:1px solid var(--hair);transition:background-color .18s ease}
+.mile:hover{background:rgba(253,251,246,.85)}
+.chips{display:flex;flex-direction:column;gap:6px;align-items:flex-start}
+.chip{font-family:var(--mono);font-size:11.5px;line-height:1;padding:5px 8px 4px;border:1px solid #C6BCA8;border-radius:3px;background:#FBF8F0;color:#4A4438;text-decoration:none;white-space:nowrap;transition:border-color .15s ease,color .15s ease,background-color .15s ease}
+.chip:hover{border-color:var(--gold);color:var(--gold-ink);background:var(--gold-tint);text-decoration:underline;text-underline-offset:2px}
+.chip.plain{border-style:dashed;color:var(--muted);cursor:default}
+.mile h3{font-family:var(--sans);font-weight:600;font-size:17px;line-height:1.35;margin:1px 0 6px;color:var(--ink)}
+.mile p{font-size:14px;line-height:1.62;color:#4A4438;margin:0;max-width:72ch}
+.fact{display:flex;gap:12px;align-items:baseline;margin:24px 0 0;padding:12px 16px;border:1px solid #D8C9A4;border-radius:4px;background:var(--gold-tint);font-size:13.2px;line-height:1.55;color:#4A4438}
+.fact b{flex:none;font-family:var(--mono);font-weight:600;font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--gold-ink);padding-top:1px}
+
+/* closing */
+.closing{border-top:1px solid var(--hair);background:#F0EADC;padding:84px 0 72px;scroll-margin-top:64px}
+.closing-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(320px,.9fr);gap:72px;align-items:start}
+.closing h2{font-family:var(--serif);font-weight:600;font-size:clamp(28px,3.2vw,38px);line-height:1.15;letter-spacing:-.015em;margin:0 0 10px;max-width:18ch;text-wrap:balance}
+.closing .sub{font-size:15px;color:var(--muted);max-width:52ch;margin:0 0 26px}
+.takeaways{list-style:none;margin:0;padding:0;border-top:1px solid #D8CDB7}
+.takeaways li{display:grid;grid-template-columns:34px minmax(0,1fr);gap:16px;padding:18px 0;border-bottom:1px solid #D8CDB7}
+.takeaways .n{font-family:var(--serif);font-style:italic;font-size:19px;color:var(--gold-ink);line-height:1.4}
+.takeaways h3{font-family:var(--sans);font-weight:600;font-size:15.5px;margin:0 0 5px;color:var(--ink)}
+.takeaways p{font-size:14px;line-height:1.6;color:var(--body);margin:0;max-width:52ch}
+.contest{border:1px solid var(--hair);border-radius:4px;background:var(--panel);padding:22px 24px 14px;box-shadow:0 24px 48px -40px rgba(25,23,18,.35)}
+.contest h3{font-family:var(--serif);font-weight:600;font-size:16px;margin:0 0 4px}
+.contest .cap{font-size:12px;color:var(--muted);margin:0 0 14px}
+.contest .row{display:flex;justify-content:space-between;align-items:baseline;gap:14px;padding:9px 0;border-top:1px solid var(--hair-soft)}
+.contest dt{font-size:13px;color:var(--muted)}
+.contest dd{margin:0;font-family:var(--mono);font-size:13px;color:var(--ink);font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}
+.contest .row.final{border-top:1px solid var(--hair)}
+.contest .row.final dt{color:var(--ink);font-weight:600}
+.contest .row.final dd{color:var(--gold-ink);font-weight:600;font-size:14px}
+.contest .row.final dd em{font-style:normal;font-weight:400;color:var(--muted);font-size:11.5px;margin-left:8px}
+.contest .note{font-size:12.5px;color:var(--muted);line-height:1.55;margin:12px 0 6px}
+
+/* footer */
+footer{border-top:1px solid var(--hair);padding:24px 0 34px}
+.foot{display:flex;justify-content:space-between;align-items:baseline;gap:20px;flex-wrap:wrap}
+.foot p{margin:0;font-size:12.5px;color:var(--muted);line-height:1.6;max-width:78ch}
+.foot .sig{font-family:var(--serif);font-size:13.5px;color:var(--ink);white-space:nowrap}
+.foot .sig span{font-family:var(--mono);font-size:11px;color:var(--muted);display:block;margin-top:2px}
+
+/* hero entrance, once */
+@media (prefers-reduced-motion:no-preference){
+  .hero .intro>*{animation:rise .65s cubic-bezier(.2,.7,.2,1) both}
+  .hero .intro>*:nth-child(2){animation-delay:.08s}
+  .hero .intro>*:nth-child(3){animation-delay:.16s}
+  .hero .ledger{animation:rise .65s cubic-bezier(.2,.7,.2,1) both;animation-delay:.2s}
+  @keyframes rise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+}
+@media (prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto}
+  *{animation:none!important;transition:none!important}
+}
+
+/* responsive */
+@media (max-width:1140px){
+  .bar{flex-wrap:wrap;row-gap:6px;padding-bottom:7px}
+  .nav{margin-left:0;width:100%}
+  .nav a{padding:5px 7px}
+}
+@media (max-width:1020px){
+  .hero-grid{grid-template-columns:minmax(0,1fr);gap:40px;align-items:start}
+  .ledger{max-width:560px}
+  .phase-grid{grid-template-columns:160px minmax(0,1fr);gap:36px}
+  .closing-grid{grid-template-columns:minmax(0,1fr);gap:44px}
+  .contest{max-width:560px}
+}
+@media (max-width:760px){
+  .wrap{padding:0 22px}
+  .bar{padding:9px 18px}
+  .nav{display:none}
+  .hero{padding:56px 0 46px}
+  .lede{font-size:17px}
+  .phase{padding:56px 0 18px}
+  .phase-grid{grid-template-columns:minmax(0,1fr);gap:14px}
+  .rail{position:static;flex-direction:row;align-items:baseline;gap:12px;padding-top:0}
+  .p-date{margin-top:0}
+  .p-name{font-size:17px;margin:0}
+  .p-body{padding-left:24px}
+  .mile{grid-template-columns:minmax(0,1fr);gap:10px}
+  .chips{flex-direction:row;flex-wrap:wrap}
+  .fact{flex-direction:column;gap:4px}
+  .closing{padding:60px 0 54px}
+  .foot{flex-direction:column;gap:10px}
+}
+@media (prefers-contrast:more){
+  :root{--muted:#57503F;--hair:#B3A88F}
+}
+@media print{
+  html{scroll-behavior:auto}
+  body{background:#fff}
+  .bar,.skip{display:none}
+  .phase{break-before:page;border-bottom:0}
+  .rail{position:static}
+  .mile,.fact,.contest{break-inside:avoid}
+  .hero{min-height:0;padding-top:0}
+  a{color:inherit;text-decoration:none}
+  .ledger,.contest{box-shadow:none}
+}
+</style>
+</head>
+<body>
+<a class="skip" href="#timeline">Skip to the timeline</a>
+
+<header class="bar">
+  <div class="brand"><a href="#top">Qoder Trading Bot — development timeline</a></div>
+  <nav class="nav" aria-label="Phases">
+    <a href="#p1"><b>01</b> Foundation</a>
+    <a href="#p2"><b>02</b> Evidence</a>
+    <a href="#p3"><b>03</b> First runs</a>
+    <a href="#p4"><b>04</b> Fast lane</a>
+    <a href="#p5"><b>05</b> Exits</a>
+    <a href="#p6"><b>06</b> Reliability</a>
+    <a href="#p7"><b>07</b> Final week</a>
+  </nav>
+</header>
+
+<main id="top">
+  <section class="hero" aria-labelledby="title">
+    <div class="wrap hero-grid">
+      <div class="intro">
+        <h1 id="title">How the paper-trading bot was built</h1>
+        <p class="lede">Twelve days, from first commit to the contest's last session. Each of the seven phases below begins with something a live paper run exposed, then names the commits that answered it — 76 commits across 13 branches, 9 merges, no live capital at any point.</p>
+        <p class="scope">17–30 NOVEMBER 2026 · <span>every claim below cites the repository or the contest store</span></p>
+      </div>
+      <aside class="ledger" aria-label="The arc, by the numbers">
+        <h2>The arc, by the numbers</h2>
+        <dl>
+          <div class="row"><dt>Commits</dt><dd>76 <em>9 merges · 13 branches</em></dd></div>
+          <div class="row"><dt>Tests, first commit → last</dt><dd>431 → 1,205</dd></div>
+          <div class="row"><dt>Contest orders filled</dt><dd>11 <em>0 rejects</em></dd></div>
+          <div class="row"><dt>Rule and cap breaches</dt><dd>0</dd></div>
+          <div class="row last"><dt>Final paper equity</dt><dd>$99,754.96 <em>−0.25%</em></dd></div>
+        </dl>
+      </aside>
+    </div>
+  </section>
+
+  <div class="timeline" id="timeline">
+    <section class="phase" id="p1" aria-labelledby="t1">
+      <div class="wrap phase-grid">
+        <div class="rail">
+          <p class="p-no">PHASE 01</p>
+          <p class="p-date">17 November</p>
+          <p class="p-name">Foundation</p>
+        </div>
+        <div class="p-body">
+          <h2 class="p-title" id="t1">A broker path, a rule wall, and a ranked universe</h2>
+          <p class="p-lede">Before any judgment could be delegated to a model, three deterministic questions had to be settled: how the bot reaches a paper account, what the contest forbids, and how a name earns a place on the buy list.</p>
+          <ol class="miles">
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/85d249b">85d249b</a></div>
+              <div>
+                <h3>MCP transport replaces the local daemon</h3>
+                <p>The moomoo OpenAPI MCP connector replaced an OpenD daemon and pinned a paper book; OAuth failures surface as typed errors instead of silent retries. Config hot reload, a bitemporal store and the risk pipeline shipped the same day: 431 tests, no live broker calls.</p>
+              </div>
+            </li>
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/1630f0f">1630f0f</a></div>
+              <div>
+                <h3>The competition wall</h3>
+                <p>Contest rules became an outer wall checked on every entry: 200 orders per session, 100 positions, a 40% single-name ceiling, a fail-closed $1 / $500m universe. Counts read from the append-only ledger, so a restart cannot clear the day — and no cap ever blocks an exit.</p>
+              </div>
+            </li>
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/996b0c5">996b0c5</a></div>
+              <div>
+                <h3>Leaderboard P1–P8</h3>
+                <p>Completed 15-minute bars, eligibility gates, a two-bar persistence gate, ATR sizing, and capped entries. An entry commits its weight and cash before the next name is sized, so two entries in one bar cannot jointly breach a floor. Selection became arithmetic before any model opinion entered: 939 tests.</p>
+              </div>
+            </li>
+          </ol>
+          <p class="fact"><b>Day one</b> 431 tests green, paper book pinned, S1 live gates still pending.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="phase" id="p2" aria-labelledby="t2">
+      <div class="wrap phase-grid">
+        <div class="rail">
+          <p class="p-no">PHASE 02</p>
+          <p class="p-date">18 November</p>
+          <p class="p-name">Evidence and trust</p>
+        </div>
+        <div class="p-body">
+          <h2 class="p-title" id="t2">Bad model output becomes a handled error</h2>
+          <p class="p-lede">The first soak ran the whole research loop and produced 44 decisions, every one no-action, with analyst contracts drifting and citations sometimes naming evidence that did not exist. The day went into making wrong answers safe, and making the evidence store real.</p>
+          <ol class="miles">
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/33ef3e2">33ef3e2</a></div>
+              <div>
+                <h3>Model output is untrusted input</h3>
+                <p>Role contracts and cited evidence are validated before use; portfolio investigations are limited to known tickers; reference prices stay application-owned. A hallucinated citation now reads as an error, not as data.</p>
+              </div>
+            </li>
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/ec56fba">ec56fba</a></div>
+              <div>
+                <h3>Safety work gets its own reserve</h3>
+                <p>Halt, gap, breach and kill cycles draw on a bounded reserve so they finish even under an exhausted budget. Unresolvable broker state became a typed anomaly trigger that cannot be demoted to save tokens.</p>
+              </div>
+            </li>
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/cbdcaf6">cbdcaf6</a></div>
+              <div>
+                <h3>Evidence that ETFs can cite</h3>
+                <p>Alpaca News and official SEC, Fed and BLS feeds replaced a dead RSS URL. ETF entries had been dying on an empty evidence store — nothing was collected, so the analyst had nothing to say about VTI.</p>
+              </div>
+            </li>
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/240ecc9">240ecc9</a></div>
+              <div>
+                <h3>A replay harness that drives the runtime</h3>
+                <p>Bar replay runs the full decision path on a virtual clock with no network; the slow lane keeps the fast suite near ten seconds. Every later fix shipped with a replay it could prove itself against.</p>
+              </div>
+            </li>
+          </ol>
+          <p class="fact"><b>Two-hour soak</b> 44 decisions, zero orders, $1M flat — the loop lived end to end, but execution was never reached.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="phase" id="p3" aria-labelledby="t3">
+      <div class="wrap phase-grid">
+        <div class="rail">
+          <p class="p-no">PHASE 03</p>
+          <p class="p-date">19–20 November</p>
+          <p class="p-name">First live runs</p>
+        </div>
+        <div class="p-body">
+          <h2 class="p-title" id="t3">Two orders in eight hours</h2>
+          <p class="p-lede">Run e executed two orders in eight hours while each decision took three to six minutes against a fifteen-minute bar, and the book closed 84% in cash. The score paid for acting on momentum, so the pipeline — not the signal — became the defect.</p>
+          <ol class="miles">
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/74059f6">74059f6</a></div>
+              <div>
+                <h3>One quota for market data</h3>
+                <p>Quotes, bars and order books share one limiter (30 per 30 seconds) that shrinks on broker −11 and recovers in quiet minutes; reads retry bounded, orders never. Failed tickers lead the next sweep, and bar close runs before feed work.</p>
+              </div>
+            </li>
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/8fc1460">8fc1460</a></div>
+              <div>
+                <h3>Quotes stay fresh mid-cycle</h3>
+                <p>A keepalive refresh runs before every agent attempt and again at the entry gate; the feed backlog is bounded and gate-rejected items are hidden from retrieval. Long agent calls had been starving the quote stream, so entries were priced on stale numbers.</p>
+              </div>
+            </li>
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/91f4873">91f4873</a></div>
+              <div>
+                <h3>The operator channel answers mid-tick</h3>
+                <p>Telegram commands are read every five seconds and /status answers from a cached snapshot; mutating commands queue for the tick so the broker session stays single-threaded. The contest book 5829978 became the pin.</p>
+              </div>
+            </li>
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/9fa48de">9fa48de</a></div>
+              <div>
+                <h3>Alerts a human can read</h3>
+                <p>Operator messages were rewritten in plain language so an alert can be acted on without decoding internal jargon; the technical detail stayed in the logs and the decision record.</p>
+              </div>
+            </li>
+          </ol>
+          <p class="fact"><b>Run e</b> 122 decisions, 2 fills, three to six minutes per decision, 84% cash at the close. The redesign started the next morning.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="phase" id="p4" aria-labelledby="t4">
+      <div class="wrap phase-grid">
+        <div class="rail">
+          <p class="p-no">PHASE 04</p>
+          <p class="p-date">20–21 November</p>
+          <p class="p-name">The fast lane</p>
+        </div>
+        <div class="p-body">
+          <h2 class="p-title" id="t4">One call per entry, built around the bar clock</h2>
+          <p class="p-lede">The entry path was rebuilt around one question at bar close: does this ranked name deserve a buy now? A deterministic prefilter and entry gate feed one QCA call; mechanical exits stopped depending on LLM cycles. Live fixes then moved entries ahead of feeds and made a doomed cycle wait instead of die.</p>
+          <ol class="miles">
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/aba843d">aba843d</a></div>
+              <div>
+                <h3>The fast lane</h3>
+                <p>Rank-confirmed names can buy at bar close through one QCA research_decision call: prefilter, packet, deadline, then the unchanged validation, risk and execution path. Market bars became citable evidence, fixing ETF entries that died on an empty store; ATR and thesis time stops author priority exits without an LLM cycle. Tier weights 8/5/3%, target 65% deployed.</p>
+              </div>
+            </li>
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/bc55863">bc55863</a></div>
+              <div>
+                <h3>The live run's fix list</h3>
+                <p>Entries dequeue first, an approved entry drains before feed work, each cycle is clamped to one attempt, and stale news work is skipped for unheld names. A mechanical exit now travels from author to submit in about two seconds, against six minutes before.</p>
+              </div>
+            </li>
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/b9f82cc">b9f82cc</a></div>
+              <div>
+                <h3>Bar-close discipline</h3>
+                <p>Fast candidates claim the per-bar cap before slow entries; one bounded critique repair logs the raw answer; the time stop waits while a horizon review is queued. A cycle with less than two minutes of budget stays queued instead of being abandoned: 1,197 tests.</p>
+              </div>
+            </li>
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/ead25ee">ead25ee</a></div>
+              <div>
+                <h3>One full cycle per tick</h3>
+                <p>A four-minute budget cut nearly every three-to-six-minute cycle. One cycle per tick with the whole seven-minute budget completed every cycle in the live run; the queue drains across ticks.</p>
+              </div>
+            </li>
+          </ol>
+          <p class="fact"><b>Live proof</b> V and COST filled through the fast lane; one call measured 62.5 seconds against the 25-second deadline, which became 90. The run closed 10/10 filled, audit 10/10 clean, −$186.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="phase" id="p5" aria-labelledby="t5">
+      <div class="wrap phase-grid">
+        <div class="rail">
+          <p class="p-no">PHASE 05</p>
+          <p class="p-date">23–24 November</p>
+          <p class="p-name">Exits and one incident</p>
+        </div>
+        <div class="p-body">
+          <h2 class="p-title" id="t5">The stops were right; the symbol table was wrong</h2>
+          <p class="p-lede">Five ATR stops closed below entry in a single session, so two adversarial design loops reviewed the exits. Their verdict: the stops were directionally right and no new exit rule was warranted — reliability was. A symbol-parsing defect then sold stock the bot never held, and the contest profile landed the same week.</p>
+          <ol class="miles">
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/3c073d6">3c073d6</a><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/9f4b841">9f4b841</a><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/73846cd">73846cd</a><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/9b2cac6">9b2cac6</a></div>
+              <div>
+                <h3>Stops anchored to the entry epoch</h3>
+                <p>Mechanical exits arm a 2.5×ATR stop from the entry anchor, allow one live sell per ticker, and mark a time stop done only when the position is flat. Re-entries re-arm from fresh data; carried names arm from the last completed session's median ATR; contest flatten stays gated behind a configured end time.</p>
+              </div>
+            </li>
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/6e7687b">6e7687b</a></div>
+              <div>
+                <h3>Phantom BRK.B → B</h3>
+                <p>One broker endpoint returns BRK.B bare and another prefixed US.BRK.B; splitting on the first dot turned BRK.B into B, and a risk exit sold 13 Barrick shares the bot never held. The fix strips only the US. prefix; an operator cover closed the short, and seven orders were re-verified.</p>
+              </div>
+            </li>
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/0e8ca32">0e8ca32</a></div>
+              <div>
+                <h3>The contest profile</h3>
+                <p>A one-day trend ranking, 0.5% risk per name, 2.5×ATR stops, 12% caps, and a same-session buy dedupe that fails closed. A five-day window rewards a faster signal and larger per-name exposure than the original five-session design: 1,121 tests.</p>
+              </div>
+            </li>
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/030acc1">030acc1</a></div>
+              <div>
+                <h3>A reviewer that never trades</h3>
+                <p>A daily pre-open pass reviews terminal decisions offline and stages notes for approval; nothing enters the trading context. Learning stays outside the live path.</p>
+              </div>
+            </li>
+          </ol>
+          <p class="fact"><b>Two design loops</b> five and four rounds with an adversarial critic. The five stops below entry were 0/5 whipsaw — entry quality carried the loss, not the exit rule.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="phase" id="p6" aria-labelledby="t6">
+      <div class="wrap phase-grid">
+        <div class="rail">
+          <p class="p-no">PHASE 06</p>
+          <p class="p-date">25–26 November</p>
+          <p class="p-name">Reliability</p>
+        </div>
+        <div class="p-body">
+          <h2 class="p-title" id="t6">Make the existing machinery actually run</h2>
+          <p class="p-lede">The design was settled; the logs were not. Cycles still started with seconds left, analysts ran one after the other, and rank-1 buys died to a per-cycle token cap. Three days of fixes targeted time, order and spend — not strategy.</p>
+          <ol class="miles">
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/8612e82">8612e82</a><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/5feb81f">5feb81f</a></div>
+              <div>
+                <h3>Anchors outrank renewals; exits drain</h3>
+                <p>The first armed anchor is authoritative for its position epoch, so a later thesis renewal cannot re-price the stop — a WMT renewal had moved it from $125.45 to $123.93. Exit work drains before and after cycles, and mechanical exits write schema-valid proposals so the audit stays strict.</p>
+              </div>
+            </li>
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/591aac0">591aac0</a></div>
+              <div>
+                <h3>Analysts run in parallel</h3>
+                <p>The two analyst calls now run concurrently; validation, repairs and store writes stay on the tick thread. The first parallel cycle finished in 64 seconds where sequential calls had needed about twice that: 1,199 tests.</p>
+              </div>
+            </li>
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/1082e6d">1082e6d</a><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/0d9218e">0d9218e</a></div>
+              <div>
+                <h3>No doomed cycles</h3>
+                <p>The tick budget rose to 360 seconds; then a cycle is admitted only with 150 seconds left, or it waits one tick with a fresh budget. The WMT cycle that forced the guard had started with six seconds and failed every call instantly.</p>
+              </div>
+            </li>
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/f43f2b0">f43f2b0</a></div>
+              <div>
+                <h3>Larger budget days</h3>
+                <p>Daily tokens rose to 6M (about 300 credits) after the 2M cap silenced long sessions. The governor measures work spent — and it had already killed rank-1 buys (DIA, IWM) that arrived late in an expensive cycle.</p>
+              </div>
+            </li>
+          </ol>
+          <p class="fact"><b>First guarded session</b> zero deadline errors, thirteen deferrals, every one run on the next tick.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="phase" id="p7" aria-labelledby="t7">
+      <div class="wrap phase-grid">
+        <div class="rail">
+          <p class="p-no">PHASE 07</p>
+          <p class="p-date">27–28 November</p>
+          <p class="p-name">Final week</p>
+        </div>
+        <div class="p-body">
+          <h2 class="p-title" id="t7">Deployable cash, and a fail-closed ending</h2>
+          <p class="p-lede">The last tuning attacked the deployment gap — most decisions still changed no exposure — by measuring idle cash against the floor and giving broad ETFs a sleeve. Then the contest's paper book disappeared mid-run, and the fail-closed design took its final test.</p>
+          <ol class="miles">
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/c154ae5">c154ae5</a></div>
+              <div>
+                <h3>The prompt learns about cash</h3>
+                <p>research_decision v2 measures idle cash against the 15% floor and a 30% broad-ETF sleeve, and a hold must justify leaving deployable cash idle. Most decisions changed no exposure; cash became an explicit question.</p>
+              </div>
+            </li>
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/ba28d70">ba28d70</a><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/4b389c0">4b389c0</a><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/ccd4f10">ccd4f10</a></div>
+              <div>
+                <h3>One-bar entries and a wider sleeve</h3>
+                <p>Entries open on the top-10 band after a single confirmed bar; the cluster cap rises and broad ETFs get a sleeve; daily and monthly budgets are uncapped behind a per-cycle guard. The rank gate stays; the wait shrinks.</p>
+              </div>
+            </li>
+            <li class="mile">
+              <div class="chips"><a class="chip" href="https://github.com/imalittledragonboy8008/MooMooLLMDecisionBot/commit/b235287">b235287</a></div>
+              <div>
+                <h3>Refresh once before the gate</h3>
+                <p>A CRWD buy was approved and abandoned eight seconds later on stale portfolio state aged by rate-limit cooldowns. Entries now attempt one bounded refresh before the freshness gate; exits are untouched. 1,205 tests — and the path never got live traffic before the end.</p>
+              </div>
+            </li>
+            <li class="mile">
+              <div class="chips"><span class="chip plain">no commit</span></div>
+              <div>
+                <h3>Fail closed when the book vanishes</h3>
+                <p>At 22:48:49 SGT on 28 November the contest book disappeared from the account list; every reconnect returned the other books. The bot refused to trade for about 27.5 hours and the pin was never repointed. The removal was the contest's own teardown — sitting still was the design working.</p>
+              </div>
+            </li>
+          </ol>
+          <p class="fact"><b>Contest close</b> 729 decisions, 11 fills, 0 rejects, 0 rule breaches, $99,754.96 final equity (−0.25%), realized P&amp;L +$34.14.</p>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <section class="closing" aria-labelledby="closing-title">
+    <div class="wrap closing-grid">
+      <div>
+        <h2 id="closing-title">What the timeline shows</h2>
+        <p class="sub">Three patterns held across all seven phases.</p>
+        <ol class="takeaways">
+          <li>
+            <span class="n">i.</span>
+            <div>
+              <h3>Every course change began with a live failure</h3>
+              <p>Two orders in eight hours, five stops below entry, a phantom short, cycles dying in their final seconds — each phase above starts with the observation, then names the commits that answered it.</p>
+            </div>
+          </li>
+          <li>
+            <span class="n">ii.</span>
+            <div>
+              <h3>Determinism held the risk; the models kept the judgment</h3>
+              <p>Size, stops, the competition wall and the record live in code that fails closed. The agents proposed every entry, and the critic could only shrink a trade — never enlarge it.</p>
+            </div>
+          </li>
+          <li>
+            <span class="n">iii.</span>
+            <div>
+              <h3>The test suite grew with the system</h3>
+              <p>431 tests on day one, 1,205 at the last commit; every merge shipped green, and the replay harness made a rerun comparable to the first run, not merely similar to it.</p>
+            </div>
+          </li>
+        </ol>
+      </div>
+      <aside class="contest" aria-label="The contest ledger">
+        <h3>The contest ledger</h3>
+        <p class="cap">Paper book 5829978 · 19–27 November 2026 · 100% simulated</p>
+        <dl>
+          <div class="row"><dt>Decisions logged</dt><dd>729</dd></div>
+          <div class="row"><dt>Orders submitted / filled</dt><dd>11 / 11</dd></div>
+          <div class="row"><dt>Broker rejects</dt><dd>0</dd></div>
+          <div class="row"><dt>Cap or rule breaches</dt><dd>0</dd></div>
+          <div class="row"><dt>Realized P&amp;L</dt><dd>+$34.14</dd></div>
+          <div class="row final"><dt>Final equity</dt><dd>$99,754.96 <em>−0.25% vs $100,000</em></dd></div>
+        </dl>
+        <p class="note">Figures from the contest evidence store (contest-20261123.sqlite3) and broker order history; they match the submission deck.</p>
+      </aside>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap foot">
+    <p>Drawn from the repository's git history — 76 commits, 9 merges, 13 branches, 17–30 November 2026 — and the contest evidence store. Every commit hash links to the repository on GitHub.</p>
+    <p class="sig">The Paper Ledger<span>Moomoo × Qoder AI Paper Trading Challenge · prepared 30 Nov 2026</span></p>
+  </div>
+</footer>
+
+<script>
+(function(){
+  var links = Array.prototype.slice.call(document.querySelectorAll('.nav a'));
+  var targets = links.map(function(a){ return document.querySelector(a.getAttribute('href')); }).filter(Boolean);
+  function setActive(){
+    var y = window.scrollY + 160, current = targets[0];
+    for (var i = 0; i < targets.length; i++){ if (targets[i].offsetTop <= y) current = targets[i]; }
+    links.forEach(function(a){
+      if (current && a.getAttribute('href') === '#' + current.id) a.setAttribute('aria-current', 'true');
+      else a.removeAttribute('aria-current');
+    });
+  }
+  var queued = false;
+  document.addEventListener('scroll', function(){
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(function(){ queued = false; setActive(); });
+  }, { passive: true });
+  setActive();
+})();
+</script>
+</body>
+</html>
