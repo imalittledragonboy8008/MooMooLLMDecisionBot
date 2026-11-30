@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Qoder Trading Bot — pipeline showcase</title>
+<style>
+:root{--paper:#F5F1E8;--ink:#191712;--muted:#6F6759;--hair:#CFC6B5;--gold:#8A6A2A;--panel:#FDFBF6}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font-family:"Segoe UI",Inter,system-ui,sans-serif}
+.bar{position:sticky;top:0;z-index:15;display:flex;justify-content:space-between;align-items:center;gap:16px;padding:10px 28px;background:rgba(245,241,232,.93);backdrop-filter:blur(6px);border-bottom:1px solid var(--hair)}
+.brand{font-family:Georgia,"Times New Roman",serif;font-size:15.5px;letter-spacing:.02em}
+.hint{font-size:12.5px;color:var(--muted)}
+.hint b{color:var(--gold);font-weight:600}
+.stage{max-width:1580px;margin:0 auto;padding:22px 32px 60px;transition:padding-right .28s ease}
+body.panel-open .stage{padding-right:456px}
+.canvas svg{width:100%;height:auto;display:block}
+g.node{cursor:pointer;transition:opacity .25s ease,filter .2s ease}
+g.node:hover{filter:drop-shadow(0 0 7px rgba(138,106,42,.5))}
+g.node.selected .card{stroke:#8A6A2A;stroke-width:2.6}
+g.node.dim{opacity:.3}
+path.edge{transition:stroke .2s ease,stroke-width .2s ease}
+path.edge.lit{stroke:#8A6A2A;stroke-width:2.2}
+#panel{position:fixed;top:0;right:0;width:420px;height:100vh;background:var(--panel);border-left:1px solid var(--hair);box-shadow:-14px 0 40px rgba(25,23,18,.12);transform:translateX(103%);transition:transform .28s ease;z-index:30;overflow-y:auto;padding:26px 28px 40px}
+#panel.open{transform:translateX(0)}
+.p-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
+.p-type{font-size:9.5px;letter-spacing:1.3px;text-transform:uppercase;padding:4px 9px;border-radius:3px;border:1px solid}
+.p-type.det{color:#5F584A;border-color:#B9AF9C;background:#F4EFE4}
+.p-type.agent{color:#E9D7A6;background:#213E70;border-color:#162F58}
+.p-type.ext{color:#5F584A;border-color:#A99E8A;background:#E8E3D7}
+.p-type.ledger{color:#6E5A2E;border-color:#C6A45C;background:#F3E7C9}
+.p-type.terminal{color:#E9D7A6;border-color:#1C1A15;background:#1C1A15}
+.p-close{border:0;background:none;font-size:22px;line-height:1;color:var(--muted);cursor:pointer;padding:2px 6px}
+.p-close:hover{color:var(--ink)}
+#panel h2{font-family:Georgia,"Times New Roman",serif;font-size:23px;line-height:1.25;margin:2px 0 8px}
+.tag{font-size:13px;font-style:italic;color:var(--muted);margin:0 0 18px;line-height:1.5}
+#panel h3{font-size:10px;letter-spacing:1.4px;text-transform:uppercase;color:var(--muted);margin:20px 0 8px;border-top:1px solid var(--hair);padding-top:12px}
+#panel p{font-size:13.4px;line-height:1.62;margin:0}
+#panel ul{margin:0;padding:0;list-style:none}
+#panel li{position:relative;padding-left:16px;font-size:13px;line-height:1.55;margin-bottom:7px;color:#3B372E}
+#panel li::before{content:"";position:absolute;left:0;top:7px;width:6px;height:6px;background:#B99646;border-radius:1px}
+#panel code{display:block;font-family:"Cascadia Mono",Consolas,monospace;font-size:11.8px;line-height:1.5;background:#F3EEDF;border:1px solid #E0D6C2;border-radius:4px;padding:8px 10px;color:#4A4438;word-break:break-word}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{border:1px solid #CFC6B5;background:#FBF8F0;color:#4A4438;font-size:11.5px;padding:4px 9px;border-radius:12px;cursor:pointer}
+.chip:hover{border-color:#8A6A2A;color:#6E5320}
+.chips .none{font-size:12px;color:var(--muted)}
+@media (max-width:1000px){
+  #panel{width:100%;height:72vh;top:auto;bottom:0;border-left:0;border-top:1px solid var(--hair);transform:translateY(103%);border-radius:14px 14px 0 0}
+  #panel.open{transform:translateY(0)}
+  body.panel-open .stage{padding-right:32px}
+  .hint{display:none}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header class="bar">
+  <div class="brand">Qoder Trading Bot — pipeline showcase</div>
+  <div class="hint"><b>Click any box</b> to expand · Esc closes · deep links: <b>#node</b></div>
+</header>
+<main class="stage"><div class="canvas"><svg xmlns="http://www.w3.org/2000/svg" width="1520" height="2380" viewBox="0 0 1520 2380" role="img" aria-label="Qoder trading pipeline flowchart">
+<defs>
+  <marker id="arrow" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M0,0 L8,4.5 L0,9 z" fill="#55503F"/></marker>
+  <marker id="arrowDash" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M0,0 L8,4.5 L0,9 z" fill="#8A6A2A"/></marker>
+  <marker id="arrowLit" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M0,0 L8,4.5 L0,9 z" fill="#8A6A2A"/></marker>
+  <marker id="arrowDashLit" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M0,0 L8,4.5 L0,9 z" fill="#8A6A2A"/></marker>
+</defs>
+<rect width="1520" height="2380" fill="#F5F1E8"/>
+<text x="60" y="54" font-size="27" font-weight="600" fill="#191712" font-family="Iowan Old Style, Georgia, 'Times New Roman', serif">From macro feed to submitted order</text>
+<text x="60" y="80" font-size="13" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">Qoder Trading Challenge · end-to-end pipeline · indigo cards are the seven QCA agents; every other step is deterministic code</text>
+<rect x="60" y="95" width="28" height="15" rx="3" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.2"/>
+<text x="96" y="108" font-size="12" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">Deterministic app step</text>
+<rect x="268.6" y="95" width="28" height="15" rx="3" fill="#213E70" stroke="#162F58" stroke-width="1.2"/>
+<text x="304.6" y="108" font-size="12" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">QCA agent · read-only</text>
+<rect x="470.9" y="95" width="28" height="15" rx="3" fill="#E8E3D7" stroke="#A99E8A" stroke-width="1.2"/>
+<text x="506.9" y="108" font-size="12" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">External system</text>
+<rect x="635.4" y="95" width="28" height="15" rx="3" fill="#F3E7C9" stroke="#C6A45C" stroke-width="1.2"/>
+<text x="671.4" y="108" font-size="12" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">Ledger / audit store</text>
+<rect x="831.4" y="95" width="28" height="15" rx="3" fill="#1C1A15" stroke="#1C1A15" stroke-width="1.2"/>
+<text x="867.4" y="108" font-size="12" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">Order submitted</text>
+<line x1="995.9" y1="104" x2="1023.9" y2="104" stroke="#8A6A2A" stroke-width="1.6" stroke-dasharray="6 5"/>
+<text x="1031.9" y="108" font-size="12" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">Feedback / audit loop</text>
+<line x1="60" y1="132" x2="1460" y2="132" stroke="#C4BAA8" stroke-width="1"/>
+<path class="edge" data-from="A" data-to="B" data-dash="0" d="M 710 260 L 710 300" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path class="edge" data-from="A" data-to="T1" data-dash="0" d="M 422 260 L 422 482 Q 422 490 414.03970247832007 490.796029752168 L 390 493.2" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="414" y="372" font-size="10.8" fill="#6F6759" font-style="italic" transform="rotate(-90 414 372)" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">broker facts</text>
+<path class="edge" data-from="B" data-to="C" data-dash="0" d="M 710 396 L 710 436" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path class="edge" data-from="C" data-to="D1" data-dash="0" d="M 710 536 L 710 576" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path class="edge" data-from="C" data-to="D2" data-dash="0" d="M 950 486 L 1014 486 Q 1022 486 1022 494 L 1022 598 Q 1022 606 1029.9914928787896 606.3688381328672 L 1100 609.6" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="958" y="476" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="start" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">admitted items</text>
+<path class="edge" data-from="D1" data-to="D2" data-dash="0" d="M 950 626 L 1040 626 Q 1048 626 1048 634 L 1048 637 Q 1048 645 1055.9997136248453 645.0676898845179 L 1100 645.44" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="958" y="616" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="start" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">interpretations</text>
+<path class="edge" data-from="D2" data-to="E" data-dash="0" d="M 1100 671.2 L 1041.9994123696188 671.9030374258228 Q 1034 672 1034 680 L 1034 760 Q 1034 768 1026 768 L 950 768" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="1042" y="722" font-size="10.8" fill="#6F6759" font-style="italic" transform="rotate(-90 1042 722)" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">bars + evidence</text>
+<path class="edge" data-from="E" data-to="F" data-dash="0" d="M 710 820 L 710 860" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path class="edge" data-from="F" data-to="G" data-dash="0" d="M 710 964 L 710 1004" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path class="edge" data-from="G" data-to="H" data-dash="0" d="M 710 1108 L 710 1148" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path class="edge" data-from="D2" data-to="H" data-dash="0" d="M 1140.8 688 L 1135.3517178529796 694.0536468300227 Q 1130 700 1122 700 L 1018 700 Q 1010 700 1010 708 L 1010 1160 Q 1010 1168 1002.0007110163103 1168.1066571864492 L 950 1168.8" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="1018" y="950" font-size="10.8" fill="#6F6759" font-style="italic" transform="rotate(-90 1018 950)" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">evidence into context</text>
+<path class="edge" data-from="T1" data-to="H" data-dash="0" d="M 390 519.2 L 416.0022136137668 519.8118167909122 Q 424 520 424 528 L 424 1192 Q 424 1200 432 1200 L 470 1200" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="432" y="900" font-size="10.8" fill="#6F6759" font-style="italic" transform="rotate(-90 432 900)" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">portfolio facts</text>
+<path class="edge" data-from="H" data-to="J1" data-dash="0" d="M 710 1252 L 710 1264 Q 710 1272 702 1272 L 498 1272 Q 490 1272 490 1280 L 490 1292" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path class="edge" data-from="H" data-to="J2" data-dash="0" d="M 710 1252 L 710 1292" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path class="edge" data-from="H" data-to="J3" data-dash="0" d="M 710 1252 L 710 1264 Q 710 1272 718 1272 L 922 1272 Q 930 1272 930 1280 L 930 1292" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path class="edge" data-from="J1" data-to="K" data-dash="0" d="M 490 1392 L 490 1404 Q 490 1412 498 1412 L 612 1412 Q 620 1412 618.0597149997093 1419.7611400011626 L 614 1436" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path class="edge" data-from="J2" data-to="K" data-dash="0" d="M 710 1392 L 710 1436" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path class="edge" data-from="J3" data-to="K" data-dash="0" d="M 930 1392 L 930 1404 Q 930 1412 922 1412 L 808 1412 Q 800 1412 801.9402850002907 1419.7611400011626 L 806 1436" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path class="edge" data-from="K" data-to="L1" data-dash="0" d="M 614 1560 L 620 1598" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="636" y="1588" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="start" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">proposal to critique</text>
+<path class="edge" data-from="K" data-to="M" data-dash="0" d="M 830 1560 L 830 1570 Q 830 1578 822 1578 L 758 1578 Q 750 1578 750 1586 L 750 1706 Q 750 1714 758 1714 L 792 1714 Q 800 1714 798.4310709188945 1721.8446454055274 L 796.4000000000001 1732" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="744" y="1650" font-size="10.8" fill="#6F6759" font-style="italic" transform="rotate(-90 744 1650)" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">to validation</text>
+<path class="edge" data-from="L1" data-to="L2" data-dash="0" d="M 720 1646 L 780 1646" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="750" y="1640" font-size="10.8" fill="#6F6759" font-style="italic" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">evidence gaps</text>
+<path class="edge" data-from="L2" data-to="K" data-dash="0" d="M 1000 1622 L 1030 1622 Q 1038 1622 1038 1614 L 1038 1506 Q 1038 1498 1030 1498 L 950 1498" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="956" y="1492" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="start" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">revise · max 1</text>
+<path class="edge" data-from="M" data-to="K" data-dash="1" d="M 950 1758.4 L 1050.00005486912 1758.0296294264106 Q 1058 1758 1058 1750 L 1058 1458 Q 1058 1450 1050.000044444074 1449.9733334814803 L 950 1449.64" fill="none" stroke="#8A6A2A" stroke-width="1.5" stroke-dasharray="6 5" marker-end="url(#arrowDash)" stroke-linejoin="round"/>
+<text x="956" y="1444" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="start" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">schema repair · max 1</text>
+<path class="edge" data-from="M" data-to="N" data-dash="0" d="M 710 1852 L 710 1892" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path class="edge" data-from="N" data-to="P1" data-dash="0" d="M 614 2002 L 617.7012169154692 2014.3373897182307 Q 620 2022 612 2022 L 593 2022 Q 585 2022 585 2030 L 585 2042" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path class="edge" data-from="N" data-to="P2" data-dash="0" d="M 801.2 2002 L 800.4791383258236 2014.0143612362738 Q 800 2022 808 2022 L 842 2022 Q 850 2022 850 2030 L 850 2042" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path class="edge" data-from="P1" data-to="Q" data-dash="0" d="M 585 2130 L 585 2144 Q 585 2152 593 2152 L 652 2152 Q 660 2152 660.613571991078 2159.9764358840125 L 662 2178" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path class="edge" data-from="P2" data-to="Q" data-dash="0" d="M 850 2130 L 850 2144 Q 850 2152 842 2152 L 768 2152 Q 760 2152 759.386428008922 2159.9764358840125 L 758 2178" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path class="edge" data-from="T1" data-to="T2" data-dash="0" d="M 225 540 L 225 716" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="237" y="634" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="start" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">positions</text>
+<path class="edge" data-from="T2" data-to="T3" data-dash="0" d="M 225 848 L 225 1004" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="237" y="932" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="start" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">threshold events</text>
+<path class="edge" data-from="T3" data-to="G" data-dash="0" d="M 390 1060 L 470 1060.16" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="430" y="1050" font-size="10.8" fill="#6F6759" font-style="italic" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">investigate?</text>
+<path class="edge" data-from="T2" data-to="M" data-dash="0" d="M 390 816.32 L 436.0001404626929 816.0474065750359 Q 444 816 444 824 L 444 1742 Q 444 1750 452 1750 L 470 1750" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<path class="edge" data-from="T2" data-to="N" data-dash="0" d="M 390 832.16 L 454.00001975301325 832.0177777338822 Q 462 832 462 840 L 462 1932 Q 462 1936 466 1936 L 470 1936" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="458" y="1926" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="end" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">exit intents · risk priority</text>
+<path class="edge" data-from="Q" data-to="R" data-dash="1" d="M 950 2224.8 L 1444.0000101585495 2224.012748987795 Q 1452 2224 1452 2216 L 1452 802.0033324079214 Q 1452 796 1446 796.2 L 1440 796.4" fill="none" stroke="#8A6A2A" stroke-width="1.5" stroke-dasharray="6 5" marker-end="url(#arrowDash)" stroke-linejoin="round"/>
+<text x="1460" y="1500" font-size="10.8" fill="#6F6759" font-style="italic" transform="rotate(-90 1460 1500)" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">reconciled outcomes</text>
+<path class="edge" data-from="Q" data-to="U" data-dash="1" d="M 950 2204 L 1464 2204 Q 1472 2204 1472 2196 L 1472 1668 Q 1472 1660 1464.0006249267674 1659.9000078115846 L 1440 1659.6" fill="none" stroke="#8A6A2A" stroke-width="1.5" stroke-dasharray="6 5" marker-end="url(#arrowDash)" stroke-linejoin="round"/>
+<text x="1480" y="1960" font-size="10.8" fill="#6F6759" font-style="italic" transform="rotate(-90 1480 1960)" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">execution status</text>
+<path class="edge" data-from="R" data-to="S" data-dash="1" d="M 1270 836 L 1270 1148" fill="none" stroke="#8A6A2A" stroke-width="1.5" stroke-dasharray="6 5" marker-end="url(#arrowDash)" stroke-linejoin="round"/>
+<text x="1282" y="990" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="start" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">outcome per thesis</text>
+<path class="edge" data-from="S" data-to="G" data-dash="0" d="M 1100 1201.76 L 997.9999809587457 1201.98254549609 Q 990 1202 990 1194 L 990 1088 Q 990 1080 982.000015999952 1079.9840000319998 L 950 1079.92" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="1024" y="1194" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="start" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">reviews due</text>
+<path class="edge" data-from="R" data-to="D2" data-dash="1" d="M 1270 716 L 1270 688" fill="none" stroke="#8A6A2A" stroke-width="1.5" stroke-dasharray="6 5" marker-end="url(#arrowDash)" stroke-linejoin="round"/>
+<text x="1282" y="706" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="start" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">audit</text>
+<path class="edge" data-from="T2" data-to="U" data-dash="1" d="M 390 792.56 L 404.0025904767619 792.2035704242279 Q 412 792 412 800 L 412 1566 Q 412 1574 420 1574 L 1262 1574 Q 1270 1574 1270 1582 L 1270 1598" fill="none" stroke="#8A6A2A" stroke-width="1.5" stroke-dasharray="6 5" marker-end="url(#arrowDash)" stroke-linejoin="round"/>
+<text x="1180" y="1566" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="end" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">risk alerts</text>
+<path class="edge" data-from="U" data-to="M" data-dash="0" d="M 1100 1648.4 L 1071.9995062185596 1648.0888834024286 Q 1064 1648 1064 1656 L 1064 1768 Q 1064 1776 1056.0000492454672 1776.0280700026474 L 950 1776.4" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="1042" y="1766" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="end" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">pause / kill</text>
+<path class="edge" data-from="U" data-to="N" data-dash="0" d="M 1100 1679.76 L 1083.9996000299975 1679.9200039997 Q 1076 1680 1076 1688 L 1076 1914 Q 1076 1922 1068.0000226756406 1921.980952434942 L 950 1921.7" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="1042" y="1912" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="end" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">flatten</text>
+<path class="edge" data-from="Q" data-to="T1" data-dash="1" d="M 470 2250.8 L 37.999986776892285 2250.0145454305034 Q 30 2250 30 2242 L 30 496 Q 30 488 38 488 L 60 488" fill="none" stroke="#8A6A2A" stroke-width="1.5" stroke-dasharray="6 5" marker-end="url(#arrowDash)" stroke-linejoin="round"/>
+<text x="452" y="2302" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="end" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">fills → portfolio refresh</text>
+<path class="edge" data-from="S" data-to="H" data-dash="0" d="M 1100 1232 L 950 1204.16" fill="none" stroke="#55503F" stroke-width="1.5" marker-end="url(#arrow)" stroke-linejoin="round"/>
+<text x="1024" y="1214" font-size="10.8" fill="#6F6759" font-style="italic" text-anchor="middle" paint-order="stroke" stroke="#F5F1E8" stroke-width="5" stroke-linejoin="round" font-family="Segoe UI, Inter, system-ui, sans-serif">prior theses</text>
+<g class="node" data-id="A" tabindex="0" role="button" aria-label="Open details: Macro feeds, news &amp; broker facts">
+<rect class="card" x="390" y="168" width="640" height="92" rx="9" fill="#E8E3D7" stroke="#A99E8A" stroke-width="1.3"/>
+<text x="406" y="207" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Macro feeds, news &amp; broker facts</text>
+<text x="406" y="230" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">Moomoo quotes + 15-min bars · RSS + Alpaca news · SEC filings &amp; earnings</text>
+<text x="406" y="246.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">Broker account: positions, cash, equity, fresh quotes</text>
+<rect x="951.2" y="178" width="64.8" height="17" rx="3" fill="rgba(25,23,18,0.06)"/>
+<text x="959.2" y="190.2" font-size="8.8" letter-spacing="1.1" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">EXTERNAL</text>
+</g>
+<g class="node" data-id="B" tabindex="0" role="button" aria-label="Open details: Ingestion &amp; universe gates">
+<rect class="card" x="470" y="300" width="480" height="96" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="486" y="339" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Ingestion &amp; universe gates</text>
+<text x="486" y="362" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">feed connectors + bar recorder, provenance stamped</text>
+<text x="486" y="378.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">eligibility · baskets · discovery · competition guardrails</text>
+</g>
+<g class="node" data-id="C" tabindex="0" role="button" aria-label="Open details: Laya — admission gate &amp; retrieval index">
+<rect class="card" x="470" y="436" width="480" height="100" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="486" y="475" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Laya — admission gate &amp; retrieval index</text>
+<text x="486" y="498" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">dedupe · relevance &amp; quality · ticker binding</text>
+<text x="486" y="514.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">admits items; emits classification hints + coverage warnings</text>
+<text x="486" y="530.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">deterministic stage 1 — not an LLM</text>
+</g>
+<g class="node" data-id="D1" tabindex="0" role="button" aria-label="Open details: interpretation-worker">
+<rect class="card" x="470" y="576" width="480" height="100" rx="9" fill="#213E70" stroke="#162F58" stroke-width="1.3"/>
+<rect x="470" y="576" width="4.5" height="100" rx="2" fill="#B99646"/>
+<text x="488" y="615" font-size="15.6" font-weight="600" fill="#F4F1E8" font-family="Segoe UI, Inter, system-ui, sans-serif">interpretation-worker</text>
+<text x="488" y="638" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">one admitted article / filing chunk</text>
+<text x="488" y="654.2" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">returns a cited interpretation — or abstains</text>
+<rect x="865.1" y="586" width="70.9" height="17" rx="3" fill="rgba(245,241,232,0.16)"/>
+<text x="873.1" y="598.2" font-size="8.8" letter-spacing="1.1" fill="#E9D7A6" font-family="Segoe UI, Inter, system-ui, sans-serif">QCA AGENT</text>
+</g>
+<g class="node" data-id="D2" tabindex="0" role="button" aria-label="Open details: Evidence store &amp; decision log">
+<rect class="card" x="1100" y="576" width="340" height="112" rx="9" fill="#F3E7C9" stroke="#C6A45C" stroke-width="1.3"/>
+<text x="1116" y="615" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Evidence store &amp; decision log</text>
+<text x="1116" y="638" font-size="12.2" fill="#6E5A2E" font-family="Segoe UI, Inter, system-ui, sans-serif">append-only SQLite WAL: evidence, citations</text>
+<text x="1116" y="654.2" font-size="12.2" fill="#6E5A2E" font-family="Segoe UI, Inter, system-ui, sans-serif">every proposal, transition, usage, order</text>
+<text x="1116" y="670.4" font-size="12.2" fill="#6E5A2E" font-family="Segoe UI, Inter, system-ui, sans-serif">auditable and replayable</text>
+<rect x="1373.4" y="586" width="52.599999999999994" height="17" rx="3" fill="rgba(25,23,18,0.06)"/>
+<text x="1381.4" y="598.2" font-size="8.8" letter-spacing="1.1" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">LEDGER</text>
+</g>
+<g class="node" data-id="E" tabindex="0" role="button" aria-label="Open details: Deterministic features &amp; score">
+<rect class="card" x="470" y="716" width="480" height="104" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="486" y="755" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Deterministic features &amp; score</text>
+<text x="486" y="778" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">returns · vol · ATR · market conformity · momentum · trend</text>
+<text x="486" y="794.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">composite → smoothing → percentile → rank</text>
+<text x="486" y="810.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">news never scores — it only gates entries</text>
+</g>
+<g class="node" data-id="F" tabindex="0" role="button" aria-label="Open details: Rank bands &amp; entry gate">
+<rect class="card" x="470" y="860" width="480" height="104" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="486" y="899" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Rank bands &amp; entry gate</text>
+<text x="486" y="922" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">top-N only · band streak · same-session dedupe · cooldown</text>
+<text x="486" y="938.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">basket &amp; correlation caps · stale-snapshot block</text>
+<text x="486" y="954.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">deterministic sizing anchor (ATR stop distance)</text>
+</g>
+<g class="node" data-id="G" tabindex="0" role="button" aria-label="Open details: Trigger engine &amp; serialized queue">
+<rect class="card" x="470" y="1004" width="480" height="104" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="486" y="1043" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Trigger engine &amp; serialized queue</text>
+<text x="486" y="1066" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">bar-close entries · clustering · fast/slow lanes · gaps</text>
+<text x="486" y="1082.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">safety events (halt / gap / breach / kill) get budget reserve</text>
+<text x="486" y="1098.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">scheduled + horizon reviews</text>
+</g>
+<g class="node" data-id="H" tabindex="0" role="button" aria-label="Open details: Context assembly &amp; cost governors">
+<rect class="card" x="470" y="1148" width="480" height="104" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="486" y="1187" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Context assembly &amp; cost governors</text>
+<text x="486" y="1210" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">evidence + interpretations + features + portfolio facts</text>
+<text x="486" y="1226.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">prior thesis + risk level + pinned config hash</text>
+<text x="486" y="1242.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">per-cycle token budget · research cooldown</text>
+</g>
+<g class="node" data-id="J1" tabindex="0" role="button" aria-label="Open details: news-macro-analyst">
+<rect class="card" x="400" y="1292" width="180" height="100" rx="9" fill="#213E70" stroke="#162F58" stroke-width="1.3"/>
+<rect x="400" y="1292" width="4.5" height="100" rx="2" fill="#B99646"/>
+<text x="418" y="1331" font-size="13.6" font-weight="600" fill="#F4F1E8" font-family="Segoe UI, Inter, system-ui, sans-serif">news-macro-analyst</text>
+<text x="418" y="1354" font-size="10.7" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">news · filings · earnings</text>
+<text x="418" y="1370.2" font-size="10.7" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">macro · cited · no trades</text>
+<rect x="531.7" y="1302" width="34.3" height="17" rx="3" fill="rgba(245,241,232,0.16)"/>
+<text x="539.7" y="1314.2" font-size="8.8" letter-spacing="1.1" fill="#E9D7A6" font-family="Segoe UI, Inter, system-ui, sans-serif">QCA</text>
+</g>
+<g class="node" data-id="J2" tabindex="0" role="button" aria-label="Open details: fundamental-analyst">
+<rect class="card" x="620" y="1292" width="180" height="100" rx="9" fill="#213E70" stroke="#162F58" stroke-width="1.3"/>
+<rect x="620" y="1292" width="4.5" height="100" rx="2" fill="#B99646"/>
+<text x="638" y="1331" font-size="13.6" font-weight="600" fill="#F4F1E8" font-family="Segoe UI, Inter, system-ui, sans-serif">fundamental-analyst</text>
+<text x="638" y="1354" font-size="10.7" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">filings · guidance</text>
+<text x="638" y="1370.2" font-size="10.7" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">valuation · cited · no trades</text>
+<rect x="751.7" y="1302" width="34.3" height="17" rx="3" fill="rgba(245,241,232,0.16)"/>
+<text x="759.7" y="1314.2" font-size="8.8" letter-spacing="1.1" fill="#E9D7A6" font-family="Segoe UI, Inter, system-ui, sans-serif">QCA</text>
+</g>
+<g class="node" data-id="J3" tabindex="0" role="button" aria-label="Open details: technical-view">
+<rect class="card" x="840" y="1292" width="180" height="100" rx="9" fill="#213E70" stroke="#162F58" stroke-width="1.3" stroke-dasharray="5 4"/>
+<rect x="840" y="1292" width="4.5" height="100" rx="2" fill="#B99646"/>
+<text x="858" y="1331" font-size="13.6" font-weight="600" fill="#F4F1E8" font-family="Segoe UI, Inter, system-ui, sans-serif">technical-view</text>
+<text x="858" y="1354" font-size="10.7" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">reads feature sets</text>
+<text x="858" y="1370.2" font-size="10.7" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">advisory · off by default</text>
+<rect x="971.7" y="1302" width="34.3" height="17" rx="3" fill="rgba(245,241,232,0.16)"/>
+<text x="979.7" y="1314.2" font-size="8.8" letter-spacing="1.1" fill="#E9D7A6" font-family="Segoe UI, Inter, system-ui, sans-serif">OFF</text>
+</g>
+<g class="node" data-id="K" tabindex="0" role="button" aria-label="Open details: research-decision">
+<rect class="card" x="470" y="1436" width="480" height="124" rx="9" fill="#213E70" stroke="#162F58" stroke-width="1.3"/>
+<rect x="470" y="1436" width="4.5" height="124" rx="2" fill="#B99646"/>
+<text x="488" y="1475" font-size="15.6" font-weight="600" fill="#F4F1E8" font-family="Segoe UI, Inter, system-ui, sans-serif">research-decision</text>
+<text x="488" y="1498" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">synthesizes analyst outputs + evidence</text>
+<text x="488" y="1514.2" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">thesis · horizon · invalidation · target weight</text>
+<text x="488" y="1530.4" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">buy / sell / hold / no-action — proposes only</text>
+<text x="488" y="1546.6" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">never sizes and never places orders</text>
+<rect x="865.1" y="1446" width="70.9" height="17" rx="3" fill="rgba(245,241,232,0.16)"/>
+<text x="873.1" y="1458.2" font-size="8.8" letter-spacing="1.1" fill="#E9D7A6" font-family="Segoe UI, Inter, system-ui, sans-serif">QCA AGENT</text>
+</g>
+<g class="node" data-id="L1" tabindex="0" role="button" aria-label="Open details: critic">
+<rect class="card" x="470" y="1598" width="250" height="96" rx="9" fill="#213E70" stroke="#162F58" stroke-width="1.3"/>
+<rect x="470" y="1598" width="4.5" height="96" rx="2" fill="#B99646"/>
+<text x="488" y="1637" font-size="15.6" font-weight="600" fill="#F4F1E8" font-family="Segoe UI, Inter, system-ui, sans-serif">critic</text>
+<text x="488" y="1660" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">one adversarial pass</text>
+<text x="488" y="1676.2" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">failure modes &amp; evidence gaps</text>
+<text x="488" y="1692.4" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">below threshold → no revision</text>
+<rect x="635.1" y="1608" width="70.9" height="17" rx="3" fill="rgba(245,241,232,0.16)"/>
+<text x="643.1" y="1620.2" font-size="8.8" letter-spacing="1.1" fill="#E9D7A6" font-family="Segoe UI, Inter, system-ui, sans-serif">QCA AGENT</text>
+</g>
+<g class="node" data-id="L2" tabindex="0" role="button" aria-label="Open details: Targeted retrieval">
+<rect class="card" x="780" y="1598" width="220" height="96" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="796" y="1637" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Targeted retrieval</text>
+<text x="796" y="1660" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">≤ 5 critic queries</text>
+<text x="796" y="1676.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">fills evidence gaps</text>
+<text x="796" y="1692.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">for the revision</text>
+</g>
+<g class="node" data-id="M" tabindex="0" role="button" aria-label="Open details: Validation &amp; financial controls">
+<rect class="card" x="470" y="1732" width="480" height="120" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="486" y="1771" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Validation &amp; financial controls</text>
+<text x="486" y="1794" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">schema · citations · ticker consistency · idempotency</text>
+<text x="486" y="1810.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">entry anchor &gt; agent weight · caps &amp; rank rechecked</text>
+<text x="486" y="1826.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">pause / kill · daily-loss stop · drawdown kill</text>
+<text x="486" y="1842.6" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">one schema repair allowed</text>
+</g>
+<g class="node" data-id="N" tabindex="0" role="button" aria-label="Open details: Order planning &amp; execution">
+<rect class="card" x="470" y="1892" width="480" height="110" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="486" y="1931" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Order planning &amp; execution</text>
+<text x="486" y="1954" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">write-ahead intent ledger · TTL revalidation</text>
+<text x="486" y="1970.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">order lifecycle + startup recovery</text>
+<text x="486" y="1986.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">risk exits never blocked by an entries pause</text>
+</g>
+<g class="node" data-id="P1" tabindex="0" role="button" aria-label="Open details: Paper execution">
+<rect class="card" x="470" y="2042" width="230" height="88" rx="9" fill="#E8E3D7" stroke="#A99E8A" stroke-width="1.3"/>
+<text x="486" y="2081" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Paper execution</text>
+<text x="486" y="2104" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">contest book</text>
+<text x="486" y="2120.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">Moomoo paper</text>
+<rect x="639.5" y="2052" width="46.5" height="17" rx="3" fill="rgba(25,23,18,0.06)"/>
+<text x="647.5" y="2064.2" font-size="8.8" letter-spacing="1.1" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">PAPER</text>
+</g>
+<g class="node" data-id="P2" tabindex="0" role="button" aria-label="Open details: Live integration">
+<rect class="card" x="730" y="2042" width="240" height="88" rx="9" fill="#E8E3D7" stroke="#A99E8A" stroke-width="1.3"/>
+<text x="746" y="2081" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Live integration</text>
+<text x="746" y="2104" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">authorized opt-in</text>
+<text x="746" y="2120.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">same gates apply</text>
+<rect x="909.5" y="2052" width="46.5" height="17" rx="3" fill="rgba(25,23,18,0.06)"/>
+<text x="917.5" y="2064.2" font-size="8.8" letter-spacing="1.1" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">GATED</text>
+</g>
+<g class="node" data-id="Q" tabindex="0" role="button" aria-label="Open details: ORDER SUBMITTED → fills reconciled">
+<rect class="card" x="470" y="2178" width="480" height="104" rx="9" fill="#1C1A15" stroke="#1C1A15" stroke-width="1.3"/>
+<text x="486" y="2217" font-size="15.6" font-weight="600" fill="#F6F2EA" font-family="Segoe UI, Inter, system-ui, sans-serif">ORDER SUBMITTED → fills reconciled</text>
+<text x="486" y="2240" font-size="12.2" fill="#D8CFB9" font-family="Segoe UI, Inter, system-ui, sans-serif">order transitions · fills · fees · positions</text>
+<text x="486" y="2256.2" font-size="12.2" fill="#D8CFB9" font-family="Segoe UI, Inter, system-ui, sans-serif">outcomes recorded; portfolio snapshot refreshed</text>
+<rect x="883.4" y="2188" width="52.599999999999994" height="17" rx="3" fill="rgba(233,215,166,0.18)"/>
+<text x="891.4" y="2200.2" font-size="8.8" letter-spacing="1.1" fill="#E9D7A6" font-family="Segoe UI, Inter, system-ui, sans-serif">BROKER</text>
+<rect x="471" y="2179" width="478" height="3.5" rx="2" fill="#B99646"/>
+</g>
+<g class="node" data-id="T1" tabindex="0" role="button" aria-label="Open details: Portfolio state">
+<rect class="card" x="60" y="436" width="330" height="104" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="76" y="475" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Portfolio state</text>
+<text x="76" y="498" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">single owner of broker facts</text>
+<text x="76" y="514.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">refreshed every tick · staleness guard</text>
+<text x="76" y="530.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">cash · equity · positions · fresh quotes</text>
+</g>
+<g class="node" data-id="T2" tabindex="0" role="button" aria-label="Open details: Risk engine &amp; exit logic">
+<rect class="card" x="60" y="716" width="330" height="132" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="76" y="755" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Risk engine &amp; exit logic</text>
+<text x="76" y="778" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">observations + decay · trend validation</text>
+<text x="76" y="794.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">daily-loss stop · drawdown kill</text>
+<text x="76" y="810.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">caps · correlation · armed ATR stops</text>
+<text x="76" y="826.6" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">exits queued with priority=risk</text>
+</g>
+<g class="node" data-id="T3" tabindex="0" role="button" aria-label="Open details: portfolio-manager">
+<rect class="card" x="60" y="1004" width="330" height="112" rx="9" fill="#213E70" stroke="#162F58" stroke-width="1.3"/>
+<rect x="60" y="1004" width="4.5" height="112" rx="2" fill="#B99646"/>
+<text x="78" y="1043" font-size="15.6" font-weight="600" fill="#F4F1E8" font-family="Segoe UI, Inter, system-ui, sans-serif">portfolio-manager</text>
+<text x="78" y="1066" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">assess_threshold on drawdown / P&amp;L bands</text>
+<text x="78" y="1082.2" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">risk_action notice after auto exits</text>
+<text x="78" y="1098.4" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">decides whether a threshold needs research</text>
+<text x="78" y="1114.6" font-size="12.2" fill="#CBD6EE" font-family="Segoe UI, Inter, system-ui, sans-serif">read-only — never orders, never reverses</text>
+<rect x="305.1" y="1014" width="70.9" height="17" rx="3" fill="rgba(245,241,232,0.16)"/>
+<text x="313.1" y="1026.2" font-size="8.8" letter-spacing="1.1" fill="#E9D7A6" font-family="Segoe UI, Inter, system-ui, sans-serif">QCA AGENT</text>
+</g>
+<g class="node" data-id="R" tabindex="0" role="button" aria-label="Open details: Measurement &amp; learning review">
+<rect class="card" x="1100" y="716" width="340" height="120" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="1116" y="755" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Measurement &amp; learning review</text>
+<text x="1116" y="778" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">control arm · attribution · exposure</text>
+<text x="1116" y="794.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">outcome classification per thesis</text>
+<text x="1116" y="810.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">replay + audit harness</text>
+</g>
+<g class="node" data-id="S" tabindex="0" role="button" aria-label="Open details: Prior theses, playbooks &amp; observations">
+<rect class="card" x="1100" y="1148" width="340" height="112" rx="9" fill="#F3E7C9" stroke="#C6A45C" stroke-width="1.3"/>
+<text x="1116" y="1187" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Prior theses, playbooks &amp; observations</text>
+<text x="1116" y="1210" font-size="12.2" fill="#6E5A2E" font-family="Segoe UI, Inter, system-ui, sans-serif">thesis log: horizon · invalidation · outcome</text>
+<text x="1116" y="1226.2" font-size="12.2" fill="#6E5A2E" font-family="Segoe UI, Inter, system-ui, sans-serif">review schedule and learned playbooks</text>
+<rect x="1373.4" y="1158" width="52.599999999999994" height="17" rx="3" fill="rgba(25,23,18,0.06)"/>
+<text x="1381.4" y="1170.2" font-size="8.8" letter-spacing="1.1" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">LEDGER</text>
+</g>
+<g class="node" data-id="U" tabindex="0" role="button" aria-label="Open details: Monitoring &amp; operator visibility">
+<rect class="card" x="1100" y="1598" width="340" height="112" rx="9" fill="#FDFBF6" stroke="#B9AF9C" stroke-width="1.3"/>
+<text x="1116" y="1637" font-size="15.6" font-weight="600" fill="#191712" font-family="Segoe UI, Inter, system-ui, sans-serif">Monitoring &amp; operator visibility</text>
+<text x="1116" y="1660" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">Telegram digest + alerts · liveness</text>
+<text x="1116" y="1676.2" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">operator pause / kill / flatten</text>
+<text x="1116" y="1692.4" font-size="12.2" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">audit view of every decision</text>
+</g>
+<line x1="60" y1="2322" x2="1460" y2="2322" stroke="#C4BAA8" stroke-width="1"/>
+<text x="760" y="2348" text-anchor="middle" font-size="12.5" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">Agents receive application-built context and return schema-checked, cited output. Gates, budgets, sizing, stops and orders never leave deterministic code.</text>
+<text x="1460" y="2348" text-anchor="end" font-size="11" fill="#6F6759" font-family="Segoe UI, Inter, system-ui, sans-serif">docs/pipeline-flow.svg</text>
+</svg></div></main>
+<aside id="panel" aria-label="Node details" aria-hidden="true"></aside>
+<script>
+(function(){
+var DETAILS = {"A":{"kind":"ext","title":"Macro feeds, news & broker facts","tagline":"Everything the bot can know enters here — quoted, filed, or reported.","what":"Connectors pull Moomoo quotes and 15-minute bars, RSS and Alpaca news, SEC filings, earnings events and the broker's account state. Each item is stamped with source and time before anything downstream can use it.","points":["Account numbers and credentials never enter agent context — only facts the application packages.","Every raw item keeps its provenance so later claims can be traced to a source.","Missing bars or dead feeds surface as coverage warnings, not silent gaps."],"code":"src/moomoo_bot/feeds.py · bars.py · broker/session.py"},"B":{"kind":"det","title":"Ingestion & universe gates","tagline":"Raw feeds become an admissible, capped universe.","what":"Feed connectors and the bar recorder write provenance-stamped evidence; discovery syncs new names; eligibility gates prune by price, liquidity and data quality; baskets and competition guardrails bound what may be traded.","points":["The universe stays config-driven; discovery only proposes additions.","Eligibility runs before any research budget is spent.","Baskets encode the sector/theme limits used later for concentration caps."],"code":"src/moomoo_bot/feeds.py · discovery.py · eligibility.py · baskets.py · competition.py"},"C":{"kind":"det","title":"Laya — admission gate & retrieval index","tagline":"Stage-1 gate: cheap, deterministic, and deliberately not an LLM.","what":"Laya de-duplicates incoming items, scores relevance and quality, binds each item to a ticker and indexes it for retrieval. It emits admission decisions plus classification hints and hourly coverage warnings.","points":["Deterministic admission keeps low-quality noise away from paid agents.","Hints shape the interpretation prompt, but the agent still cites its own evidence.","Coverage warnings flag thin data before a decision depends on it."],"code":"src/moomoo_bot/laya.py"},"D1":{"kind":"agent","title":"interpretation-worker","tagline":"One bounded chunk in, one cited interpretation out — or an abstention.","what":"For each admitted article or filing chunk, the interpretation-worker returns the fixed interpretation schema: what the item says, how it relates to the ticker, and which evidence IDs support it. It may abstain when the chunk is unusable.","points":["Read-only: it never proposes trades or delegates work.","One fresh cloud session per dispatched turn; schema repaired at most once.","Failures are logged and skipped — the cycle continues with whatever succeeded."],"tasks":"qoder-agents/interpretation-worker/SKILL.md · tasks: interpret, repair"},"D2":{"kind":"ledger","title":"Evidence store & decision log","tagline":"The audit spine — everything that happened, with citations.","what":"An append-only SQLite WAL store holds admitted evidence, interpretations, proposals, every decision-state transition, token usage and orders. Replay and audit tooling read from here.","points":["Proposals must cite IDs that exist in the store.","Decision transitions are legal-state-checked and append-only.","The ledger is what makes the bot's behaviour explainable after the fact."],"code":"src/moomoo_bot/store/store.py · decision_log.py · citations.py"},"E":{"kind":"det","title":"Deterministic features & score","tagline":"Deterministic math turns bars into rank.","what":"Features are computed from 15-minute bars and daily snapshots: returns, volatility, ATR, market conformity, momentum and trend. A smoothed composite becomes a percentile and a rank.","points":["News never scores — it only gates or blocks entries.","15-min bars with a 30-bar window; roughly 15 sessions of history is the ceiling.","Rank, not raw score, drives the entry bands."],"code":"src/moomoo_bot/features.py · scoring/ · ranking.py"},"F":{"kind":"det","title":"Rank bands & entry gate","tagline":"Only top ranks may become buys, and only with a deterministic size.","what":"On each bar close the entry pipeline turns rank bands into candidate entries: top-N only, with streak persistence, same-session dedupe, cooldowns, basket and correlation caps and a stale-snapshot block. It also fixes the target weight from ATR stop distance.","points":["Agents cannot talk past rank or caps — the sizing anchor is deterministic.","Stale quotes block entry; one refresh happens before the gate.","Band streaks and cooldowns stop churn."],"code":"src/moomoo_bot/ranking.py · orchestrator.py (EntryPipeline) · sizing.py"},"G":{"kind":"det","title":"Trigger engine & serialized queue","tagline":"Work is queued as auditable cycles, not ad-hoc calls.","what":"Triggers arrive from bar-close entries, correlation clustering, gaps, risk advisories, PM reviews and scheduled or horizon reviews. Each becomes a serialized cycle with a lane (fast/slow) and a budget.","points":["Safety-critical triggers (halt, gap, breach, kill) add a token reserve so they complete.","One queue and one cycle engine prevent stampedes.","A failed cycle never auto-requeues."],"code":"src/moomoo_bot/triggers.py"},"H":{"kind":"det","title":"Context assembly & cost governors","tagline":"Agents see exactly this context — and nothing else.","what":"The ContextBuilder pins a config snapshot and packs evidence, interpretations, features, portfolio facts, the prior thesis and the current risk level. Cost governors enforce per-cycle token budgets and research cooldowns before any agent is called.","points":["The config hash is embedded so a decision is reproducible.","Budget exhaustion abandons discretionary cycles — safety cycles still run.","Agents never receive the execution engine or config write access."],"code":"src/moomoo_bot/orchestrator.py (ContextBuilder) · config.py"},"J1":{"kind":"agent","title":"news-macro-analyst","tagline":"Evidence-cited macro and news analysis, never a proposal.","what":"Given the packaged context, the news-macro-analyst interprets news, filings, earnings events and macro evidence for one ticker and returns a read-only, cited report.","points":["Never proposes trades.","If it fails, the failure is logged and the decision agent synthesizes what succeeded.","Output is schema-checked before it can influence a decision."],"tasks":"qoder-agents/news-macro-analyst/SKILL.md · task: analyze"},"J2":{"kind":"agent","title":"fundamental-analyst","tagline":"Fundamentals read through the same evidence discipline.","what":"The fundamental-analyst reviews supplied fundamentals, filed results, guidance, valuation context and financial health, and returns a cited report with positive and negative factors.","points":["Factor entries reference evidence IDs.","Read-only by design.","Disabled or failed roles are skipped visibly, never silently faked."],"tasks":"qoder-agents/fundamental-analyst/SKILL.md · task: analyze"},"J3":{"kind":"agent","title":"technical-view","tagline":"Optional technical view — off by default.","what":"When enabled, the technical-view agent interprets the deterministic price and volume feature set for one ticker. It is advisory only and can be disabled entirely.","points":["Disabled by default in config.","Cannot propose, size or execute.","Deterministic features remain the source of truth for entry bands."],"tasks":"qoder-agents/technical-view/SKILL.md · enabled: false"},"K":{"kind":"agent","title":"research-decision","tagline":"The judgment step: synthesize everything into a thesis and a proposal.","what":"The research-decision agent combines analyst outputs and evidence into a thesis (with horizon and invalidation conditions) and a target-weight proposal: buy, sell, hold or no-action. It may revise once after critique and repair one schema failure.","points":["Proposes only — it never computes quantities or calls a broker.","Entry weights are re-anchored to deterministic sizing for leaderboard buys.","Sells and reduces stay the agent's or risk engine's call; no reverse of an exit."],"tasks":"qoder-agents/research-decision/SKILL.md · tasks: propose, revise, repair"},"L1":{"kind":"agent","title":"critic","tagline":"One adversarial pass, bounded and optional.","what":"For exposure-changing proposals, the critic looks for failure modes and evidence gaps and returns findings. If severity is below the revision threshold, the proposal proceeds unrevisioned. If the entry is already blocked, the critic is skipped to save tokens.","points":["At most one critique and one revision per cycle.","Can demand targeted evidence but never revises or executes itself.","Critic failures do not block the decision — they are logged."],"tasks":"qoder-agents/critic/SKILL.md · task: critique"},"L2":{"kind":"det","title":"Targeted retrieval","tagline":"Fresh evidence, only where the critic pointed.","what":"Targeted retrieval runs the critic's missing-evidence queries (up to five, ten hits each) against the store and hands the results to the single revision.","points":["Bounded queries and hits prevent open-ended research.","Retrieved items are recorded so the revision is auditable.","No critique means no retrieval and no extra cost."],"code":"src/moomoo_bot/orchestrator.py (_critic_loop targeted retrieval)"},"M":{"kind":"det","title":"Validation & financial controls","tagline":"The line where judgment becomes an admissible order.","what":"The validator checks schema, citations, ticker consistency, idempotent sizing and target weight, then applies financial controls: entries pause/kill, daily-loss stop, drawdown kill switch, caps and fresh rank and quote rechecks. Approved proposals move through validated, risk_checked and approved.","points":["Entry anchor outranks agent-supplied weight; thesis ATR never overrides the anchor.","One schema repair is allowed before abandonment.","Risk-reducing exits are never blocked by an entries pause."],"code":"src/moomoo_bot/validation.py · orchestrator.py (_finish) · risk.py controls"},"N":{"kind":"det","title":"Order planning & execution","tagline":"Write-ahead intents, TTL revalidation, no duplicate sends.","what":"Execution writes an intent before contacting the broker, revalidates price and freshness at send time, and walks the order through its lifecycle with startup recovery. Risk exits jump the queue with priority=risk.","points":["Fresh data is required for entries; stale data never cancels an exit.","Duplicate order IDs are not treated as rejections — ambiguity freezes the pipeline.","Paper and live share the same path; only the venue differs."],"code":"src/moomoo_bot/execution.py"},"P1":{"kind":"ext","title":"Paper execution","tagline":"Contest mode: the paper book.","what":"Paper execution targets a Moomoo paper account; the contest book 5829978 was retired when the contest ended on 2026-11-29. Fake broker sessions back the offline and replay suites.","points":["Same validation, sizing and lifecycle as live.","No real money moves in paper mode.","The book disappears at contest teardown — the bot fails closed, it does not repoint."],"code":"src/moomoo_bot/broker/fake.py · moomoo_mcp.py (paper mode)"},"P2":{"kind":"ext","title":"Live integration","tagline":"Live mode is an explicit opt-in, not a switch that drifts.","what":"Authorized live integration sends the same approved intents to the live broker session when enabled. It was never used during the competition.","points":["Live requires deliberate configuration and authorization.","Identical gates and validation apply.","Credentials stay in the session layer, never in agent context."],"code":"src/moomoo_bot/broker/session.py · mcp.py"},"Q":{"kind":"terminal","title":"ORDER SUBMITTED → fills reconciled","tagline":"The spine ends here — and the learning loop begins.","what":"Order transitions, fills and fees are polled back, positions and cash refresh the portfolio snapshot, and outcomes are recorded for measurement. This is the last point where the bot can still be surprised.","points":["Portfolio state is refreshed from broker facts, not assumed.","Every fill and fee is reconciled against the intent ledger.","Outside-session closes are submitted as market-on-open where needed."],"code":"src/moomoo_bot/execution.py (poll_orders) · portfolio.py"},"T1":{"kind":"det","title":"Portfolio state","tagline":"One owner for broker truth.","what":"PortfolioState refreshes positions, cash, equity and quotes every tick, guards staleness and carries a state_version. If the gateway is down, the tick fails closed rather than trading on stale facts.","points":["Context, risk and validation all read the same snapshot.","Stale state blocks entries and is called out.","State versioning makes concurrent changes visible."],"code":"src/moomoo_bot/portfolio.py"},"T2":{"kind":"det","title":"Risk engine & exit logic","tagline":"Deterministic risk exits — the bot's own hand on the brake.","what":"The risk engine scores observations with decay and trend validation, applies per-ticker caps and correlation limits, watches daily-loss and drawdown thresholds, and manages armed ATR stops. Hard events can bypass limits once. Exits are queued with priority=risk.","points":["Stop arming is epoch-safe; anchor outranks thesis ATR.","Budget-aware retries; a killed retry never silently re-arms.","Auto exits are deterministic — LLM 'mechanical exit' claims do not drive them."],"code":"src/moomoo_bot/risk.py · sizing.py (stop distance) · execution.py"},"T3":{"kind":"agent","title":"portfolio-manager","tagline":"Advisory judgment on threshold events — no hands on the wheel.","what":"At drawdown and P&L bands the portfolio-manager agent assesses whether a research cycle should investigate a candidate ticker. It also receives a risk_action notice after every automatic exit. It can abstain.","points":["Read-only: never places orders and never reverses an exit.","The risk thresholds context is supplied by the app, not invented by the model.","A failed call logs no-investigate and retries on the next pass."],"tasks":"qoder-agents/portfolio-manager/SKILL.md · tasks: assess_threshold, risk_action"},"R":{"kind":"det","title":"Measurement & learning review","tagline":"Did the decision work? Measured, not narrated.","what":"Measurement classifies outcomes per thesis against a control arm, tracks attribution and exposure, and feeds a replay/audit harness and the periodic digest.","points":["Outcome classes are recorded with the decision, not reconstructed later.","Replay cannot reproduce abstentions — a known limit.","The digest surfaces risk actions and open positions."],"code":"src/moomoo_bot/measurement.py · harness.py · replay.py"},"S":{"kind":"ledger","title":"Prior theses, playbooks & observations","tagline":"Memory that changes the next decision.","what":"The thesis log stores horizon, invalidation conditions, review_by and outcomes; holds renew a thesis; scheduled and horizon reviews re-enter the trigger queue; prior theses and learned playbooks are retrieved into the next context.","points":["Time stops are calendar-based; reviews skip weekends.","Invalidated theses are recorded with the condition that broke them.","Prior work enters context as evidence, not as an order."],"code":"src/moomoo_bot/orchestrator.py (ThesisLog) · store/retrieval.py"},"U":{"kind":"det","title":"Monitoring & operator visibility","tagline":"A human can always see it — and always stop it.","what":"Operator controls cover Telegram digest and alerts, liveness checks, pause variants, kill and flatten. Every decision is visible in an audit view of the ledger.","points":["Operator commands are polled every tick.","Pause affects entries only; exits still run.","A missing or dead feed raises a liveness alert rather than silence."],"code":"src/moomoo_bot/operator.py · runtime.py (digest, liveness)"}};
+var KIND = {det:"Deterministic", agent:"QCA agent", ext:"External system", ledger:"Ledger / store", terminal:"Order submitted"};
+var panel = document.getElementById("panel");
+var gs = Array.prototype.slice.call(document.querySelectorAll("g.node"));
+var es = Array.prototype.slice.call(document.querySelectorAll("path.edge"));
+var cur = null;
+function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+function uniq(a){return a.filter(function(v,i){return a.indexOf(v)===i;});}
+function chips(ids){
+  if(!ids.length) return '<span class="none">—</span>';
+  return ids.map(function(id){
+    var title = DETAILS[id] ? DETAILS[id].title : id;
+    return '<button class="chip" data-jump="' + id + '">' + esc(title) + '</button>';
+  }).join("");
+}
+function show(id, instant){
+  var d = DETAILS[id]; if(!d) return;
+  cur = id;
+  gs.forEach(function(g){
+    var sel = g.getAttribute("data-id") === id;
+    g.classList.toggle("selected", sel);
+    g.classList.toggle("dim", !sel);
+  });
+  es.forEach(function(p){
+    var on = p.getAttribute("data-from") === id || p.getAttribute("data-to") === id;
+    var dash = p.getAttribute("data-dash") === "1";
+    p.classList.toggle("lit", on);
+    p.setAttribute("marker-end", on ? (dash ? "url(#arrowDashLit)" : "url(#arrowLit)") : (dash ? "url(#arrowDash)" : "url(#arrow)"));
+  });
+  var ins = [], outs = [];
+  es.forEach(function(p){
+    var f = p.getAttribute("data-from"), t = p.getAttribute("data-to");
+    if(t === id) ins.push(f);
+    if(f === id) outs.push(t);
+  });
+  var h = '<div class="p-head"><span class="p-type ' + d.kind + '">' + esc(KIND[d.kind] || d.kind) + '</span><button class="p-close" aria-label="Close details">×</button></div>';
+  h += '<h2>' + esc(d.title) + '</h2><p class="tag">' + esc(d.tagline) + '</p>';
+  h += '<h3>What happens</h3><p>' + esc(d.what) + '</p>';
+  if(d.points && d.points.length) h += '<h3>Guardrails</h3><ul>' + d.points.map(function(p){return '<li>' + esc(p) + '</li>';}).join("") + '</ul>';
+  if(d.code) h += '<h3>Code</h3><code>' + esc(d.code) + '</code>';
+  if(d.tasks) h += '<h3>QCA agent skill</h3><code>' + esc(d.tasks) + '</code>';
+  h += '<h3>Receives from</h3><div class="chips">' + chips(uniq(ins)) + '</div>';
+  h += '<h3>Feeds into</h3><div class="chips">' + chips(uniq(outs)) + '</div>';
+  panel.innerHTML = h;
+  panel.classList.add("open");
+  panel.setAttribute("aria-hidden", "false");
+  document.body.classList.add("panel-open");
+  try { history.replaceState(null, "", "#" + id); } catch(e) {}
+  setTimeout(function(){
+    var g = document.querySelector('g.node[data-id="' + id + '"]');
+    if(!g) return;
+    var r = g.getBoundingClientRect();
+    var avail = window.innerWidth > 1000 ? window.innerHeight : window.innerHeight * 0.3;
+    var target = window.scrollY + r.top + r.height / 2 - avail / 2;
+    window.scrollTo({top: Math.max(0, target), behavior: instant ? "auto" : "smooth"});
+  }, 340);
+}
+function close(){
+  cur = null;
+  gs.forEach(function(g){ g.classList.remove("selected", "dim"); });
+  es.forEach(function(p){
+    p.classList.remove("lit");
+    p.setAttribute("marker-end", p.getAttribute("data-dash") === "1" ? "url(#arrowDash)" : "url(#arrow)");
+  });
+  panel.classList.remove("open");
+  panel.setAttribute("aria-hidden", "true");
+  document.body.classList.remove("panel-open");
+  if(location.hash) { try { history.replaceState(null, "", location.pathname + location.search); } catch(e) {} }
+}
+gs.forEach(function(g){
+  g.addEventListener("click", function(){ show(g.getAttribute("data-id")); });
+  g.addEventListener("keydown", function(e){
+    if(e.key === "Enter" || e.key === " "){ e.preventDefault(); show(g.getAttribute("data-id")); }
+  });
+});
+panel.addEventListener("click", function(e){
+  if(e.target.closest(".p-close")){ close(); return; }
+  var j = e.target.closest("[data-jump]");
+  if(j){ show(j.getAttribute("data-jump")); }
+});
+document.addEventListener("keydown", function(e){ if(e.key === "Escape") close(); });
+window.addEventListener("hashchange", function(){
+  var id = location.hash.slice(1);
+  if(DETAILS[id]) show(id, true); else close();
+});
+var start = location.hash.slice(1);
+if(DETAILS[start]) show(start, true);
+})();
+</script>
+</body>
+</html>
